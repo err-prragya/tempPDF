@@ -22,6 +22,67 @@ export interface FolderPdfEntry {
   name: string;
   fileSize: number;
   lastModified?: number;
+  contentHash?: string;
+}
+
+const FINGERPRINT_CHUNK_BYTES = 64 * 1024;
+
+function fallbackDigestHex(bytes: Uint8Array): string {
+  // Deterministic 128-bit dual FNV-1a fallback when crypto.subtle is unavailable (e.g. non-HTTPS LAN)
+  let h1 = 0x811c9dc5;
+  let h2 = 0x9e3779b9;
+  for (let i = 0; i < bytes.length; i++) {
+    h1 ^= bytes[i];
+    h1 = Math.imul(h1, 0x01000193) >>> 0;
+    h2 ^= bytes[bytes.length - 1 - i] ^ (i & 0xff);
+    h2 = Math.imul(h2, 0x85ebca6b) >>> 0;
+  }
+  return `${h1.toString(16).padStart(8, '0')}${h2.toString(16).padStart(8, '0')}`;
+}
+
+/**
+ * Computes a fast content fingerprint from file size + head, middle, and tail 64 KB slices
+ * so renamed or moved PDFs inside the library folder retain their highlights and variants.
+ */
+export async function computeBlobFingerprint(blob: Blob): Promise<string> {
+  const size = blob.size;
+  let combined: Uint8Array;
+
+  if (size <= FINGERPRINT_CHUNK_BYTES * 3) {
+    combined = new Uint8Array(await blob.arrayBuffer());
+  } else {
+    const midOffset = Math.max(0, Math.floor(size / 2 - FINGERPRINT_CHUNK_BYTES / 2));
+    const tailOffset = Math.max(0, size - FINGERPRINT_CHUNK_BYTES);
+    const [headBuf, midBuf, tailBuf] = await Promise.all([
+      blob.slice(0, FINGERPRINT_CHUNK_BYTES).arrayBuffer(),
+      blob.slice(midOffset, midOffset + FINGERPRINT_CHUNK_BYTES).arrayBuffer(),
+      blob.slice(tailOffset, size).arrayBuffer(),
+    ]);
+    const head = new Uint8Array(headBuf);
+    const mid = new Uint8Array(midBuf);
+    const tail = new Uint8Array(tailBuf);
+    combined = new Uint8Array(head.length + mid.length + tail.length);
+    combined.set(head, 0);
+    combined.set(mid, head.length);
+    combined.set(tail, head.length + mid.length);
+  }
+
+  let hex = '';
+  if (typeof globalThis.crypto?.subtle?.digest === 'function') {
+    try {
+      const digestInput = new Uint8Array(combined.byteLength);
+      digestInput.set(combined);
+      const hashBuffer = await globalThis.crypto.subtle.digest('SHA-256', digestInput);
+      const hashBytes = new Uint8Array(hashBuffer);
+      hex = Array.from(hashBytes.slice(0, 16), (b) => b.toString(16).padStart(2, '0')).join('');
+    } catch {
+      hex = fallbackDigestHex(combined);
+    }
+  } else {
+    hex = fallbackDigestHex(combined);
+  }
+
+  return `fp_${size}_${hex}`;
 }
 
 export function normalizeDocumentRecord(
@@ -78,6 +139,7 @@ export function normalizeDocumentRecord(
     id: doc.id || createId('pdf'),
     name: doc.name,
     fileSize: typeof doc.fileSize === 'number' && doc.fileSize > 0 ? doc.fileSize : fallbackFileSize,
+    ...(typeof doc.contentHash === 'string' && doc.contentHash ? { contentHash: doc.contentHash } : {}),
     pageCount: typeof doc.pageCount === 'number' && doc.pageCount > 0 ? doc.pageCount : 1,
     addedAt: typeof doc.addedAt === 'number' ? doc.addedAt : now,
     greyscale: Boolean(doc.greyscale),
@@ -130,20 +192,66 @@ export function mergeFolderPdfsWithMetadata(
 } {
   const nextDocsMap: Record<string, PdfDocumentRecord> = { ...existingMetadata.documents };
   const activeDocuments: PdfDocumentRecord[] = [];
+  const presentNames = new Set(pdfFiles.map((f) => f.name));
+
+  // Index unclaimed (moved/renamed) metadata entries by contentHash
+  const unclaimedByHash = new Map<string, string[]>();
+  for (const [key, doc] of Object.entries(existingMetadata.documents)) {
+    if (presentNames.has(key) || !doc.contentHash) continue;
+    const list = unclaimedByHash.get(doc.contentHash);
+    if (list) list.push(key);
+    else unclaimedByHash.set(doc.contentHash, [key]);
+  }
 
   for (const file of pdfFiles) {
-    const existing = nextDocsMap[file.name];
-    const record = existing
-      ? normalizeDocumentRecord({ ...existing, name: file.name, fileSize: file.fileSize }, file.fileSize)
+    let sourceRecord = nextDocsMap[file.name];
+    let migratedFromKey: string | null = null;
+
+    if (!sourceRecord && file.contentHash) {
+      const candidates = unclaimedByHash.get(file.contentHash);
+      if (candidates && candidates.length > 0) {
+        // Prefer an entry that actually carries user annotations or settings
+        let chosenIdx = candidates.findIndex((k) => {
+          const rec = nextDocsMap[k];
+          return (
+            rec &&
+            (rec.variants.length > 1 ||
+              (rec.imagePins?.length ?? 0) > 0 ||
+              rec.variants.some((v) => v.highlights.length > 0))
+          );
+        });
+        if (chosenIdx < 0) chosenIdx = 0;
+        migratedFromKey = candidates.splice(chosenIdx, 1)[0] ?? null;
+        if (migratedFromKey) {
+          sourceRecord = nextDocsMap[migratedFromKey];
+        }
+      }
+    }
+
+    const record = sourceRecord
+      ? normalizeDocumentRecord(
+          {
+            ...sourceRecord,
+            name: file.name,
+            fileSize: file.fileSize,
+            contentHash: file.contentHash || sourceRecord.contentHash,
+          },
+          file.fileSize
+        )
       : normalizeDocumentRecord(
           {
             id: createId('pdf'),
             name: file.name,
             fileSize: file.fileSize,
+            contentHash: file.contentHash,
             addedAt: file.lastModified || now,
           },
           file.fileSize
         );
+
+    if (migratedFromKey && migratedFromKey !== file.name) {
+      delete nextDocsMap[migratedFromKey];
+    }
     nextDocsMap[file.name] = record;
     activeDocuments.push(record);
   }

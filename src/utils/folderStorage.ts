@@ -1,5 +1,6 @@
 import type { PdfDocumentRecord } from '../types/pdf';
 import {
+  computeBlobFingerprint,
   FOLDER_DATA_FILENAME,
   mergeFolderPdfsWithMetadata,
   parseFolderMetadata,
@@ -138,7 +139,7 @@ export interface FolderScanResult {
 export async function scanFolderHandle(
   dirHandle: FileSystemDirectoryHandleWithPerms
 ): Promise<FolderScanResult> {
-  const pdfEntries: FolderPdfEntry[] = [];
+  const rawPdfFiles: Array<{ relPath: string; file: File }> = [];
   const fileHandlesByName: Record<string, FileSystemFileHandle> = {};
   const dirHandlesByPath: Record<string, FileSystemDirectoryHandleWithPerms> = {
     '': dirHandle,
@@ -184,11 +185,7 @@ export async function scanFolderHandle(
         const fileHandle = entry as FileSystemFileHandle;
         const file = await fileHandle.getFile();
         const relPath = joinRelativePath(prefixPath, entry.name);
-        pdfEntries.push({
-          name: relPath,
-          fileSize: file.size,
-          lastModified: file.lastModified,
-        });
+        rawPdfFiles.push({ relPath, file });
         fileHandlesByName[relPath] = fileHandle;
       }
     }
@@ -197,6 +194,22 @@ export async function scanFolderHandle(
   await walkDirectory(dirHandle, '');
 
   const parsedMeta = parseFolderMetadata(rawMetadataText);
+  const pdfEntries: FolderPdfEntry[] = await Promise.all(
+    rawPdfFiles.map(async ({ relPath, file }) => {
+      const existing = parsedMeta.documents[relPath];
+      const contentHash =
+        existing?.contentHash && existing.fileSize === file.size
+          ? existing.contentHash
+          : await computeBlobFingerprint(file);
+      return {
+        name: relPath,
+        fileSize: file.size,
+        lastModified: file.lastModified,
+        contentHash,
+      };
+    })
+  );
+
   const { activeDocuments, metadata } = mergeFolderPdfsWithMetadata(pdfEntries, parsedMeta);
   const subfolders = Array.from(subfoldersSet).sort((a, b) =>
     a.localeCompare(b, undefined, { numeric: true, sensitivity: 'base' })
@@ -359,7 +372,7 @@ export async function scanFallbackDirectoryFiles(fileList: FileList): Promise<{
   subfolders: string[];
 }> {
   const files = Array.from(fileList);
-  const pdfEntries: FolderPdfEntry[] = [];
+  const rawPdfFiles: Array<{ relPath: string; file: File }> = [];
   const filesByName: Record<string, File> = {};
   const subfoldersSet = new Set<string>();
   let rawMetaText: string | null = null;
@@ -399,16 +412,28 @@ export async function scanFallbackDirectoryFiles(fileList: FileList): Promise<{
     const leafName = relParts[relParts.length - 1];
     if (leafName.toLowerCase().endsWith('.pdf')) {
       const relPath = relParts.join('/');
-      pdfEntries.push({
-        name: relPath,
-        fileSize: file.size,
-        lastModified: file.lastModified,
-      });
+      rawPdfFiles.push({ relPath, file });
       filesByName[relPath] = file;
     }
   }
 
   const parsedMeta = parseFolderMetadata(rawMetaText);
+  const pdfEntries: FolderPdfEntry[] = await Promise.all(
+    rawPdfFiles.map(async ({ relPath, file }) => {
+      const existing = parsedMeta.documents[relPath];
+      const contentHash =
+        existing?.contentHash && existing.fileSize === file.size
+          ? existing.contentHash
+          : await computeBlobFingerprint(file);
+      return {
+        name: relPath,
+        fileSize: file.size,
+        lastModified: file.lastModified,
+        contentHash,
+      };
+    })
+  );
+
   const { activeDocuments, metadata } = mergeFolderPdfsWithMetadata(pdfEntries, parsedMeta);
   const subfolders = Array.from(subfoldersSet).sort((a, b) =>
     a.localeCompare(b, undefined, { numeric: true, sensitivity: 'base' })

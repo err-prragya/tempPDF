@@ -34,6 +34,7 @@ export interface PdfDocumentRecord {
   id: string;
   name: string;
   fileSize: number;
+  contentHash?: string; // Fast content fingerprint to preserve metadata across renames/moves
   pageCount: number;
   addedAt: number;
   greyscale: boolean;
