@@ -2,8 +2,15 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import type { HighlightRect, ImagePin, PdfDocumentRecord } from './types/pdf';
 import { LibraryView, type FolderMode } from './components/LibraryView';
 import { LandscapeReader } from './components/LandscapeReader';
+import { PdfEditMode } from './components/PdfEditMode';
 import { OfflineIndicator } from './components/OfflineIndicator';
-import { FOLDER_DATA_FILENAME, serializeFolderMetadata, type FolderMetadataFile } from './utils/folderMetadata';
+import {
+  computeBlobFingerprint,
+  FOLDER_DATA_FILENAME,
+  serializeFolderMetadata,
+  type FolderMetadataFile,
+} from './utils/folderMetadata';
+import { splitParentAndBaseName } from './utils/folderTree';
 import {
   clearSavedFolderHandle,
   deleteImageAssetFromFolder,
@@ -48,6 +55,8 @@ export default function App() {
   const [currentFolderPath, setCurrentFolderPath] = useState<string>('');
   const [activeDocId, setActiveDocId] = useState<string | null>(null);
   const [activeSource, setActiveSource] = useState<Blob | Uint8Array | null>(null);
+  const [activeMode, setActiveMode] = useState<'reader' | 'edit'>('reader');
+  const [editReturnView, setEditReturnView] = useState<'library' | 'reader'>('library');
   const [isLoading, setIsLoading] = useState(true);
   const [isBusy, setIsBusy] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
@@ -280,11 +289,15 @@ export default function App() {
   };
 
   const openDocumentById = useCallback(
-    async (docId: string, requestFs = false) => {
+    async (
+      docId: string,
+      mode: 'reader' | 'edit' = 'reader',
+      returnTo: 'library' | 'reader' = 'library'
+    ) => {
       const targetDoc = documents.find((d) => d.id === docId);
       if (!targetDoc) return;
 
-      if (requestFs && typeof document !== 'undefined') {
+      if (mode === 'reader' && typeof document !== 'undefined') {
         try {
           if (!document.fullscreenElement) {
             document.documentElement.requestFullscreen?.().catch(() => {});
@@ -295,6 +308,18 @@ export default function App() {
           }
         } catch {
           // Ignore if fullscreen is blocked
+        }
+      } else if (mode === 'edit' && typeof document !== 'undefined') {
+        try {
+          if (document.fullscreenElement) {
+            document.exitFullscreen?.().catch(() => {});
+          }
+          const orientation = screen.orientation as ScreenOrientation & {
+            unlock?: () => void;
+          };
+          orientation?.unlock?.();
+        } catch {
+          // ignore
         }
       }
 
@@ -314,6 +339,8 @@ export default function App() {
           return;
         }
 
+        setEditReturnView(returnTo);
+        setActiveMode(mode);
         setActiveSource(source);
         setActiveDocId(docId);
       } catch (err) {
@@ -322,6 +349,61 @@ export default function App() {
       }
     },
     [documents, folderMode]
+  );
+
+  const handleSaveEditedPdf = useCallback(
+    async (rebuiltBytes: Uint8Array, updatedDoc: PdfDocumentRecord) => {
+      const newBlob = new Blob([rebuiltBytes.slice().buffer], { type: 'application/pdf' });
+      const newContentHash = await computeBlobFingerprint(newBlob);
+      const nextRecord: PdfDocumentRecord = {
+        ...updatedDoc,
+        fileSize: newBlob.size,
+        contentHash: newContentHash,
+      };
+      const { parentPath, baseName } = splitParentAndBaseName(nextRecord.name);
+      const outFile = new File([newBlob], baseName, {
+        type: 'application/pdf',
+        lastModified: Date.now(),
+      });
+
+      if (folderMode === 'readwrite' && dirHandleRef.current) {
+        const written = await writePdfFileToFolder(
+          dirHandleRef.current,
+          outFile,
+          parentPath,
+          dirHandlesByPathRef.current
+        );
+        fileHandlesRef.current[written.relativePath] = written.fileHandle;
+        const nextDocs = documentsRef.current.map((d) =>
+          d.id === nextRecord.id ? nextRecord : d
+        );
+        commitDocuments(nextDocs);
+        metadataRef.current = await writeFolderMetadata(
+          dirHandleRef.current,
+          nextDocs,
+          metadataRef.current
+        );
+      } else {
+        fallbackFilesRef.current[nextRecord.name] = outFile;
+        const nextDocs = documentsRef.current.map((d) =>
+          d.id === nextRecord.id ? nextRecord : d
+        );
+        commitDocuments(nextDocs);
+
+        // Offer direct file download in read-only fallback mode since disk overwrite is unavailable
+        const url = URL.createObjectURL(newBlob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = baseName;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        URL.revokeObjectURL(url);
+      }
+
+      setActiveSource(newBlob);
+    },
+    [folderMode, commitDocuments]
   );
 
   const handleImportFiles = async (
@@ -377,6 +459,7 @@ export default function App() {
           const fileHandle = fileHandlesRef.current[addedDoc.name];
           if (fileHandle) {
             const fileBlob = await fileHandle.getFile();
+            setActiveMode('reader');
             setActiveSource(fileBlob);
             setActiveDocId(addedDoc.id);
           }
@@ -553,6 +636,28 @@ export default function App() {
     );
   }
 
+  if (activeDoc && activeSource && activeMode === 'edit') {
+    return (
+      <>
+        <OfflineIndicator />
+        <PdfEditMode
+          documentRecord={activeDoc}
+          pdfSource={activeSource}
+          returnTargetLabel={editReturnView === 'reader' ? 'Reader' : 'Library'}
+          onBack={() => {
+            if (editReturnView === 'reader') {
+              setActiveMode('reader');
+            } else {
+              setActiveDocId(null);
+              setActiveSource(null);
+            }
+          }}
+          onSaveEditedPdf={handleSaveEditedPdf}
+        />
+      </>
+    );
+  }
+
   if (activeDoc && activeSource) {
     return (
       <>
@@ -563,6 +668,10 @@ export default function App() {
         onExit={() => {
           setActiveDocId(null);
           setActiveSource(null);
+        }}
+        onEditPages={() => {
+          setEditReturnView('reader');
+          setActiveMode('edit');
         }}
         onPagesResolved={(numPages) => {
           updateActiveDocument((doc) =>
@@ -729,7 +838,8 @@ export default function App() {
         onImportFiles={handleImportFiles}
         onCreateSampleInFolder={handleCreateSampleInFolder}
         onExportFallbackMetadata={handleExportFallbackMetadata}
-        onOpenDocument={(id) => openDocumentById(id, true)}
+        onOpenDocument={(id) => openDocumentById(id, 'reader', 'library')}
+        onEditDocument={(id) => openDocumentById(id, 'edit', 'library')}
         onDeleteDocument={handleDeleteDocument}
         onClearError={() => setErrorMessage(null)}
       />

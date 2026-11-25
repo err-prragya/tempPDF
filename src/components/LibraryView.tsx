@@ -11,6 +11,7 @@ import {
   FolderOpen,
   FolderSync,
   Maximize2,
+  Pencil,
   RefreshCw,
   Trash2,
 } from 'lucide-react';
@@ -43,6 +44,7 @@ interface LibraryViewProps {
   onCreateSampleInFolder: () => void;
   onExportFallbackMetadata: () => void;
   onOpenDocument: (docId: string) => void;
+  onEditDocument: (docId: string) => void;
   onDeleteDocument: (docId: string) => void;
   onClearError: () => void;
 }
@@ -64,6 +66,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
   onCreateSampleInFolder,
   onExportFallbackMetadata,
   onOpenDocument,
+  onEditDocument,
   onDeleteDocument,
   onClearError,
 }) => {
@@ -484,6 +487,15 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                     </div>
 
                     <div className="flex items-center gap-2 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => onEditDocument(doc.id)}
+                        aria-label={`Edit pages of ${doc.name}`}
+                        className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-200 bg-slate-800 hover:bg-slate-700 rounded-lg transition-colors whitespace-nowrap shrink-0 min-h-[36px]"
+                      >
+                        <Pencil className="w-3.5 h-3.5 text-amber-400" aria-hidden="true" />
+                        <span>Edit</span>
+                      </button>
                       <button
                         type="button"
                         onClick={() => onOpenDocument(doc.id)}

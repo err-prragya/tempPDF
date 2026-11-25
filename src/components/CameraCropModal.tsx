@@ -11,6 +11,7 @@ interface CameraCropModalProps {
   isOpen: boolean;
   onClose: () => void;
   onConfirmCroppedFile: (file: File) => void;
+  confirmLabel?: string;
 }
 
 interface CapturedFrame {
@@ -30,6 +31,7 @@ export const CameraCropModal: React.FC<CameraCropModalProps> = ({
   isOpen,
   onClose,
   onConfirmCroppedFile,
+  confirmLabel = 'Crop & Place',
 }) => {
   const videoRef = useRef<HTMLVideoElement>(null);
   const streamRef = useRef<MediaStream | null>(null);
@@ -539,7 +541,7 @@ export const CameraCropModal: React.FC<CameraCropModalProps> = ({
               className="flex-1 inline-flex items-center justify-center gap-2 px-5 py-3 text-sm font-semibold text-slate-950 bg-amber-400 hover:bg-amber-300 rounded-xl transition-colors disabled:opacity-50"
             >
               <Check className="w-4 h-4" aria-hidden="true" />
-              <span>{isExporting ? 'Cropping...' : 'Crop & Place'}</span>
+              <span>{isExporting ? 'Cropping...' : confirmLabel}</span>
             </button>
           </div>
         )}

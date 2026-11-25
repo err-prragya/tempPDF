@@ -9,6 +9,7 @@ import {
   ChevronUp,
   Copy,
   EyeOff,
+  FilePenLine,
   Lock,
   Maximize2,
   Minimize2,
@@ -56,6 +57,7 @@ interface LandscapeReaderProps {
   documentRecord: PdfDocumentRecord;
   pdfSource: Blob | Uint8Array;
   onExit: () => void;
+  onEditPages?: () => void;
   onPagesResolved?: (numPages: number) => void;
   onToggleGreyscale: (greyscale: boolean) => void;
   onChangeOpacity: (opacity: number) => void;
@@ -86,6 +88,7 @@ export const LandscapeReader: React.FC<LandscapeReaderProps> = ({
   documentRecord,
   pdfSource,
   onExit,
+  onEditPages,
   onPagesResolved,
   onToggleGreyscale,
   onChangeOpacity,
@@ -1723,6 +1726,27 @@ export const LandscapeReader: React.FC<LandscapeReaderProps> = ({
                       <Camera className="w-3.5 h-3.5 text-amber-400" aria-hidden="true" />
                       <span>Capture Image Pin</span>
                     </button>
+
+                    {onEditPages && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setIsMenuOpen(false);
+                          try {
+                            if (document.fullscreenElement) {
+                              document.exitFullscreen?.().catch(() => {});
+                            }
+                          } catch {
+                            // ignore
+                          }
+                          onEditPages();
+                        }}
+                        className="col-span-2 inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-100 bg-slate-800 hover:bg-slate-700 border border-slate-700 rounded-lg transition-colors whitespace-nowrap"
+                      >
+                        <FilePenLine className="w-3.5 h-3.5 text-amber-400" aria-hidden="true" />
+                        <span>Edit PDF Pages</span>
+                      </button>
+                    )}
 
                     {!isBase && (
                       <>
