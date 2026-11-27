@@ -26,7 +26,7 @@ import {
   writePdfFileToFolder,
   type FileSystemDirectoryHandleWithPerms,
 } from './utils/folderStorage';
-import { validatePdfHeader } from './utils/pdfLoader';
+import { validatePdfHeader, warmPdfWorker } from './utils/pdfLoader';
 import { createSamplePdfBytes } from './utils/samplePdf';
 import {
   addHighlightToVariant,
@@ -73,6 +73,8 @@ export default function App() {
     documents: {},
   });
   const fingerprintCancelRef = useRef(0);
+  const activeDocIdRef = useRef<string | null>(null);
+  activeDocIdRef.current = activeDocId;
 
   const commitDocuments = useCallback((nextDocs: PdfDocumentRecord[]) => {
     documentsRef.current = nextDocs;
@@ -80,8 +82,12 @@ export default function App() {
   }, []);
 
   useEffect(() => {
+    const warmTimer = window.setTimeout(() => {
+      warmPdfWorker();
+    }, 350);
     const cache = assetUrlCacheRef.current;
     return () => {
+      window.clearTimeout(warmTimer);
       for (const url of cache.values()) {
         URL.revokeObjectURL(url);
       }
@@ -103,6 +109,12 @@ export default function App() {
           fingerprintCancelRef.current !== token ||
           dirHandleRef.current !== handle
         ) {
+          return;
+        }
+        if (activeDocIdRef.current !== null) {
+          window.setTimeout(() => {
+            void step();
+          }, 1000);
           return;
         }
         if (index >= missingIds.length) {
@@ -426,23 +438,26 @@ export default function App() {
         setActiveSource(source);
         setActiveDocId(docId);
 
-        // Lazily compute & store contentHash when opening an unhashed document
+        // Lazily compute & store contentHash after initial page render settles
         if (folderMode === 'readwrite' && !targetDoc.contentHash && dirHandleRef.current) {
           const currentHandle = dirHandleRef.current;
-          void computeBlobFingerprint(source)
-            .then((hash) => {
-              if (!hash || dirHandleRef.current !== currentHandle) return;
-              const nextDocs = documentsRef.current.map((d) =>
-                d.id === docId && !d.contentHash ? { ...d, contentHash: hash } : d
-              );
-              commitDocuments(nextDocs);
-              writeFolderMetadata(currentHandle, nextDocs, metadataRef.current)
-                .then((nextMeta) => {
-                  metadataRef.current = nextMeta;
-                })
-                .catch(() => {});
-            })
-            .catch(() => {});
+          window.setTimeout(() => {
+            if (dirHandleRef.current !== currentHandle) return;
+            void computeBlobFingerprint(source)
+              .then((hash) => {
+                if (!hash || dirHandleRef.current !== currentHandle) return;
+                const nextDocs = documentsRef.current.map((d) =>
+                  d.id === docId && !d.contentHash ? { ...d, contentHash: hash } : d
+                );
+                commitDocuments(nextDocs);
+                writeFolderMetadata(currentHandle, nextDocs, metadataRef.current)
+                  .then((nextMeta) => {
+                    metadataRef.current = nextMeta;
+                  })
+                  .catch(() => {});
+              })
+              .catch(() => {});
+          }, 1500);
         }
       } catch (err) {
         console.error('Failed to read PDF from folder:', err);

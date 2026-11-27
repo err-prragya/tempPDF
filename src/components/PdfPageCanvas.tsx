@@ -310,13 +310,13 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
     };
 
     const dist = Math.abs(pageIndex - (currentPageIndexRef.current ?? 0));
-    if (dist <= 1) {
+    if (dist === 0) {
       void startRender();
     } else {
-      // Short yield for distant overscan pages so visible pages claim queue priority first
+      // Short yield for non-focused pages so the active page claims worker priority first
       timerId = window.setTimeout(() => {
         void startRender();
-      }, 20);
+      }, 35);
     }
 
     return () => {

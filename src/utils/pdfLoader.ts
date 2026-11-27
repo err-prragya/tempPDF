@@ -10,15 +10,36 @@ export interface ParsedPdfHandle {
   dispose: () => Promise<void>;
 }
 
-const RANGE_STREAM_THRESHOLD_BYTES = 256 * 1024;
-const RANGE_CHUNK_BYTES = 64 * 1024;
+// Local File/Blob reads up to 80 MB are read in a single sequential pass and transferred
+// zero-copy into PDF.js LocalPdfManager (eliminating range-request MissingDataException round-trips).
+// Truly huge PDFs (> 80 MB) stream on demand in 1 MB chunks with disableStream: true.
+const HUGE_PDF_STREAM_THRESHOLD_BYTES = 80 * 1024 * 1024;
+const HUGE_PDF_CHUNK_BYTES = 1024 * 1024;
+
+let sharedPdfWorker: pdfjsLib.PDFWorker | null = null;
+
+function getSharedPdfWorker(): pdfjsLib.PDFWorker | undefined {
+  if (typeof Worker === 'undefined') return undefined;
+  if (!sharedPdfWorker || sharedPdfWorker.destroyed) {
+    sharedPdfWorker = new pdfjsLib.PDFWorker();
+  }
+  return sharedPdfWorker;
+}
+
+export function warmPdfWorker(): void {
+  try {
+    getSharedPdfWorker();
+  } catch {
+    // Ignore if workers are unavailable in environment
+  }
+}
 
 class BlobRangeTransport extends pdfjsLib.PDFDataRangeTransport {
   private readonly blob: Blob;
   private aborted = false;
 
   constructor(blob: Blob, initialData: Uint8Array) {
-    super(blob.size, initialData, false);
+    super(blob.size, initialData, true);
     this.blob = blob;
   }
 
@@ -57,43 +78,43 @@ export async function validatePdfHeader(file: File): Promise<boolean> {
 }
 
 /**
- * Loads a PDF using on-demand 64 KB Blob byte-range streaming for large files so opening
- * hundreds-of-megabytes PDFs reads only the trailer/xref and viewed pages immediately.
+ * Opens a PDF fast using zero-copy worker transfer (`LocalPdfManager`) for files up to 80 MB,
+ * and 1 MB on-demand byte-range streaming (`disableStream: true`) for huge PDFs > 80 MB.
  */
 export async function openPdfHandle(source: Blob | Uint8Array): Promise<ParsedPdfHandle> {
-  let objectUrl: string | null = null;
   let rangeTransport: BlobRangeTransport | null = null;
-
   let loadingTask: pdfjsLib.PDFDocumentLoadingTask;
 
-  if (source instanceof Blob && source.size > RANGE_STREAM_THRESHOLD_BYTES) {
-    const initialBuf = await source.slice(0, RANGE_CHUNK_BYTES).arrayBuffer();
+  const commonOptions = {
+    worker: getSharedPdfWorker(),
+    useSystemFonts: true,
+    cMapUrl: '/pdfjs/cmaps/',
+    cMapPacked: true,
+    standardFontDataUrl: '/pdfjs/standard_fonts/',
+    wasmUrl: '/pdfjs/wasm/',
+    iccUrl: '/pdfjs/iccs/',
+  };
+
+  if (source instanceof Blob && source.size > HUGE_PDF_STREAM_THRESHOLD_BYTES) {
+    const initialBuf = await source.slice(0, HUGE_PDF_CHUNK_BYTES).arrayBuffer();
     rangeTransport = new BlobRangeTransport(source, new Uint8Array(initialBuf));
     loadingTask = pdfjsLib.getDocument({
+      ...commonOptions,
       range: rangeTransport,
-      rangeChunkSize: RANGE_CHUNK_BYTES,
+      rangeChunkSize: HUGE_PDF_CHUNK_BYTES,
+      disableStream: true,
       disableAutoFetch: true,
-      useSystemFonts: true,
-      cMapUrl: '/pdfjs/cmaps/',
-      cMapPacked: true,
-      standardFontDataUrl: '/pdfjs/standard_fonts/',
-      wasmUrl: '/pdfjs/wasm/',
-      iccUrl: '/pdfjs/iccs/',
     });
   } else {
-    const blob =
-      source instanceof Blob
-        ? source
-        : new Blob([source.slice().buffer], { type: 'application/pdf' });
-    objectUrl = URL.createObjectURL(blob);
+    // Copy Uint8Array cleanly if caller holds it; for Blob read once sequentially and transfer zero-copy
+    const bytes =
+      source instanceof Uint8Array
+        ? new Uint8Array(source)
+        : new Uint8Array(await source.arrayBuffer());
+
     loadingTask = pdfjsLib.getDocument({
-      url: objectUrl,
-      useSystemFonts: true,
-      cMapUrl: '/pdfjs/cmaps/',
-      cMapPacked: true,
-      standardFontDataUrl: '/pdfjs/standard_fonts/',
-      wasmUrl: '/pdfjs/wasm/',
-      iccUrl: '/pdfjs/iccs/',
+      ...commonOptions,
+      data: bytes,
     });
   }
 
@@ -120,9 +141,6 @@ export async function openPdfHandle(source: Blob | Uint8Array): Promise<ParsedPd
         } catch {
           // ignore destroy errors
         }
-        if (objectUrl) {
-          URL.revokeObjectURL(objectUrl);
-        }
       },
     };
   } catch (err) {
@@ -130,9 +148,6 @@ export async function openPdfHandle(source: Blob | Uint8Array): Promise<ParsedPd
       rangeTransport?.abort();
     } catch {
       // ignore
-    }
-    if (objectUrl) {
-      URL.revokeObjectURL(objectUrl);
     }
     try {
       await loadingTask.destroy();
