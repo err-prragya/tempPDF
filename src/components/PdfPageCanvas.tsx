@@ -69,9 +69,9 @@ interface DragState {
   mode: DragGestureMode | 'blocked';
 }
 
-const MAX_CANVAS_PIXEL_WIDTH = 1800;
-const MAX_CANVAS_PIXEL_HEIGHT = 2400;
-const MAX_CANVAS_PIXEL_AREA = 1800 * 2200;
+const MAX_CANVAS_PIXEL_WIDTH = 1440;
+const MAX_CANVAS_PIXEL_HEIGHT = 1920;
+const MAX_CANVAS_PIXEL_AREA = 1440 * 1600;
 const EMPTY_HIGHLIGHTS: HighlightRect[] = [];
 const EMPTY_PINS: ImagePin[] = [];
 
@@ -185,7 +185,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
               onPageAspectRatioRef.current?.(pageIndex, safeH / safeW);
 
               const rawScale = pageWidth / safeW;
-              const dpr = Math.min(window.devicePixelRatio || 1, 1.5);
+              const dpr = Math.min(window.devicePixelRatio || 1, 1.35);
               const maxWScale = MAX_CANVAS_PIXEL_WIDTH / safeW;
               const maxHScale = MAX_CANVAS_PIXEL_HEIGHT / safeH;
               const maxAreaScale = Math.sqrt(
@@ -247,7 +247,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
             onPageAspectRatioRef.current?.(pageIndex, nextRatio);
 
             const rawScale = pageWidth / safeW;
-            const dpr = Math.min(window.devicePixelRatio || 1, 1.5);
+            const dpr = Math.min(window.devicePixelRatio || 1, 1.35);
             const maxWScale = MAX_CANVAS_PIXEL_WIDTH / safeW;
             const maxHScale = MAX_CANVAS_PIXEL_HEIGHT / safeH;
             const maxAreaScale = Math.sqrt(MAX_CANVAS_PIXEL_AREA / Math.max(1, safeW * safeH));

@@ -20,7 +20,6 @@ import {
   buildFolderTree,
   getBreadcrumbs,
   getFolderNodeAtPath,
-  getPdfDisplayName,
   splitParentAndBaseName,
 } from '../utils/folderTree';
 import { PWAInstallButton } from './PWAInstallButton';
@@ -297,7 +296,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                   <div className="min-w-0">
                     <h1
                       data-testid="connected-folder-name"
-                      className="font-display text-lg font-bold text-white truncate"
+                      className="font-display text-lg font-bold text-white break-words"
                     >
                       {isInSubfolder ? currentNode.name : folderName}
                     </h1>
@@ -461,32 +460,34 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                   );
                 })}
 
-                {currentNode.documents.map((doc) => (
-                  <div
-                    key={doc.id}
-                    data-testid={`pdf-row-${doc.name}`}
-                    className="flex items-center justify-between gap-4 px-5 py-4 hover:bg-slate-900 transition-colors"
-                  >
-                    <div className="flex items-center gap-3.5 min-w-0">
-                      <FileText
-                        className="w-4 h-4 text-slate-400 shrink-0"
-                        aria-hidden="true"
-                      />
-                      <div className="min-w-0">
-                        <h2
-                          title={doc.name}
-                          className="font-display text-sm font-semibold text-white truncate"
-                        >
-                          {getPdfDisplayName(doc.name)}
-                        </h2>
-                        <p className="text-xs text-slate-400 font-mono-num">
-                          {doc.variants.length}{' '}
-                          {doc.variants.length === 1 ? 'variant' : 'variants'}
-                        </p>
+                {currentNode.documents.map((doc) => {
+                  const fullFileName = splitParentAndBaseName(doc.name).baseName;
+                  return (
+                    <div
+                      key={doc.id}
+                      data-testid={`pdf-row-${doc.name}`}
+                      className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 px-5 py-4 hover:bg-slate-900 transition-colors"
+                    >
+                      <div className="flex items-start sm:items-center gap-3.5 min-w-0">
+                        <FileText
+                          className="w-4 h-4 text-slate-400 shrink-0 mt-0.5 sm:mt-0"
+                          aria-hidden="true"
+                        />
+                        <div className="min-w-0">
+                          <h2
+                            title={doc.name}
+                            className="font-display text-sm font-semibold text-white break-words whitespace-normal leading-snug"
+                          >
+                            {fullFileName}
+                          </h2>
+                          <p className="text-xs text-slate-400 font-mono-num">
+                            {doc.variants.length}{' '}
+                            {doc.variants.length === 1 ? 'variant' : 'variants'}
+                          </p>
+                        </div>
                       </div>
-                    </div>
 
-                    <div className="flex items-center gap-2 shrink-0">
+                      <div className="flex items-center gap-2 shrink-0 self-end sm:self-auto">
                       <button
                         type="button"
                         onClick={() => onEditDocument(doc.id)}
@@ -515,8 +516,9 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                         </button>
                       )}
                     </div>
-                  </div>
-                ))}
+                    </div>
+                  );
+                })}
               </section>
             )}
           </>

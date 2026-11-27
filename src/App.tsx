@@ -5,6 +5,7 @@ import { LandscapeReader } from './components/LandscapeReader';
 import { PdfEditMode } from './components/PdfEditMode';
 import { OfflineIndicator } from './components/OfflineIndicator';
 import {
+  computeBlobFingerprint,
   FOLDER_DATA_FILENAME,
   serializeFolderMetadata,
   type FolderMetadataFile,
@@ -71,6 +72,7 @@ export default function App() {
     updatedAt: Date.now(),
     documents: {},
   });
+  const fingerprintCancelRef = useRef(0);
 
   const commitDocuments = useCallback((nextDocs: PdfDocumentRecord[]) => {
     documentsRef.current = nextDocs;
@@ -87,8 +89,82 @@ export default function App() {
     };
   }, []);
 
+  const scheduleFingerprintBackfill = useCallback(
+    (handle: FileSystemDirectoryHandleWithPerms, docs: PdfDocumentRecord[]) => {
+      const missingIds = docs.filter((d) => !d.contentHash).map((d) => d.id);
+      if (missingIds.length === 0) return;
+
+      const token = ++fingerprintCancelRef.current;
+      let index = 0;
+      let dirtySinceFlush = 0;
+
+      const step = async () => {
+        if (
+          fingerprintCancelRef.current !== token ||
+          dirHandleRef.current !== handle
+        ) {
+          return;
+        }
+        if (index >= missingIds.length) {
+          if (dirtySinceFlush > 0) {
+            metadataRef.current = await writeFolderMetadata(
+              handle,
+              documentsRef.current,
+              metadataRef.current
+            ).catch(() => metadataRef.current);
+          }
+          return;
+        }
+
+        const docId = missingIds[index++];
+        const target = documentsRef.current.find((d) => d.id === docId);
+        if (target && !target.contentHash) {
+          const fh = fileHandlesRef.current[target.name];
+          if (fh) {
+            try {
+              const file = await fh.getFile();
+              const hash = await computeBlobFingerprint(file);
+              if (
+                fingerprintCancelRef.current === token &&
+                dirHandleRef.current === handle
+              ) {
+                const updated = documentsRef.current.map((d) =>
+                  d.id === docId && !d.contentHash ? { ...d, contentHash: hash } : d
+                );
+                commitDocuments(updated);
+                dirtySinceFlush++;
+                if (dirtySinceFlush >= 10) {
+                  dirtySinceFlush = 0;
+                  metadataRef.current = await writeFolderMetadata(
+                    handle,
+                    updated,
+                    metadataRef.current
+                  ).catch(() => metadataRef.current);
+                }
+              }
+            } catch {
+              // ignore transient read error during background backfill
+            }
+          }
+        }
+
+        if (fingerprintCancelRef.current === token) {
+          window.setTimeout(() => {
+            void step();
+          }, 80);
+        }
+      };
+
+      window.setTimeout(() => {
+        void step();
+      }, 250);
+    },
+    [commitDocuments]
+  );
+
   const applyScannedHandle = useCallback(
     async (handle: FileSystemDirectoryHandleWithPerms) => {
+      fingerprintCancelRef.current++;
       dirHandleRef.current = handle;
       fallbackFilesRef.current = {};
       const scan = await scanFolderHandle(handle);
@@ -100,16 +176,24 @@ export default function App() {
       setSubfolders(scan.subfolders);
       setFolderMode('readwrite');
 
-      // Ensure .temppdf-data.json is initialized if PDFs exist in folder
-      if (scan.documents.length > 0) {
+      // Only write .temppdf-data.json on load when documents are new, moved, or need metadata sync
+      const needsInitialSync =
+        scan.documents.length > 0 &&
+        scan.documents.some((doc) => {
+          const prev = scan.metadata.documents[doc.name];
+          return !prev || prev.id !== doc.id || prev.fileSize !== doc.fileSize;
+        });
+      if (needsInitialSync) {
         metadataRef.current = await writeFolderMetadata(
           handle,
           scan.documents,
           scan.metadata
         );
       }
+
+      scheduleFingerprintBackfill(handle, scan.documents);
     },
-    [commitDocuments]
+    [commitDocuments, scheduleFingerprintBackfill]
   );
 
   // On startup, check if user previously linked a folder handle
@@ -341,12 +425,31 @@ export default function App() {
         setActiveMode(mode);
         setActiveSource(source);
         setActiveDocId(docId);
+
+        // Lazily compute & store contentHash when opening an unhashed document
+        if (folderMode === 'readwrite' && !targetDoc.contentHash && dirHandleRef.current) {
+          const currentHandle = dirHandleRef.current;
+          void computeBlobFingerprint(source)
+            .then((hash) => {
+              if (!hash || dirHandleRef.current !== currentHandle) return;
+              const nextDocs = documentsRef.current.map((d) =>
+                d.id === docId && !d.contentHash ? { ...d, contentHash: hash } : d
+              );
+              commitDocuments(nextDocs);
+              writeFolderMetadata(currentHandle, nextDocs, metadataRef.current)
+                .then((nextMeta) => {
+                  metadataRef.current = nextMeta;
+                })
+                .catch(() => {});
+            })
+            .catch(() => {});
+        }
       } catch (err) {
         console.error('Failed to read PDF from folder:', err);
         setErrorMessage(`Could not read "${targetDoc.name}" from the folder.`);
       }
     },
-    [documents, folderMode]
+    [documents, folderMode, commitDocuments]
   );
 
   const handleApplyPageEdits = useCallback(

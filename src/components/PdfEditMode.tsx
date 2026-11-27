@@ -13,8 +13,13 @@ import {
   Trash2,
 } from 'lucide-react';
 import type { PdfDocumentRecord, VirtualPageSpec } from '../types/pdf';
-import { getPdfDisplayName } from '../utils/folderTree';
-import { openPdfHandle, schedulePageRender, type ParsedPdfHandle } from '../utils/pdfLoader';
+import { splitParentAndBaseName } from '../utils/folderTree';
+import {
+  openPdfHandle,
+  schedulePageRender,
+  type LoadedPdfProxy,
+  type ParsedPdfHandle,
+} from '../utils/pdfLoader';
 import {
   buildVirtualPageSpecsFromEditable,
   createDefaultVirtualPages,
@@ -65,6 +70,73 @@ function getPreviewDimensionsPct(
   };
 }
 
+interface LazyEditThumbProps {
+  originalPageIndex: number;
+  pageNumberLabel: number;
+  thumbUrl: string | undefined;
+  widthPct: string;
+  heightPct: string;
+  addedRotation: number;
+  onRequestRender: (originalPageIndex: number) => void;
+}
+
+const LazyEditThumb: React.FC<LazyEditThumbProps> = ({
+  originalPageIndex,
+  pageNumberLabel,
+  thumbUrl,
+  widthPct,
+  heightPct,
+  addedRotation,
+  onRequestRender,
+}) => {
+  const holderRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (thumbUrl) return;
+    const el = holderRef.current;
+    if (!el) return;
+
+    if (typeof IntersectionObserver === 'undefined') {
+      onRequestRender(originalPageIndex);
+      return;
+    }
+
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((entry) => entry.isIntersecting)) {
+          observer.disconnect();
+          onRequestRender(originalPageIndex);
+        }
+      },
+      { rootMargin: '250px 0px' }
+    );
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [thumbUrl, originalPageIndex, onRequestRender]);
+
+  return (
+    <div ref={holderRef} className="w-full h-full flex items-center justify-center">
+      {thumbUrl ? (
+        <img
+          src={thumbUrl}
+          alt={`Page ${pageNumberLabel} preview`}
+          draggable={false}
+          style={{
+            width: widthPct,
+            height: heightPct,
+            transform: `rotate(${addedRotation}deg)`,
+          }}
+          className="object-contain bg-white shadow-md rounded-[2px] transition-transform duration-150 select-none pointer-events-none"
+        />
+      ) : (
+        <span className="text-[11px] font-mono-num text-slate-500">
+          Page {originalPageIndex + 1}
+        </span>
+      )}
+    </div>
+  );
+};
+
 export const PdfEditMode: React.FC<PdfEditModeProps> = ({
   documentRecord,
   pdfSource,
@@ -81,6 +153,8 @@ export const PdfEditMode: React.FC<PdfEditModeProps> = ({
   const pdfAspectRatiosRef = useRef<Record<number, number>>({});
   const documentRecordRef = useRef<PdfDocumentRecord>(documentRecord);
   documentRecordRef.current = documentRecord;
+  const pdfProxyRef = useRef<LoadedPdfProxy | null>(null);
+  const renderedThumbPagesRef = useRef<Set<number>>(new Set());
 
   const [pages, setPages] = useState<EditablePdfPage[]>([]);
   const [originalPageCount, setOriginalPageCount] = useState<number>(0);
@@ -133,10 +207,12 @@ export const PdfEditMode: React.FC<PdfEditModeProps> = ({
     return () => window.clearTimeout(timer);
   }, [savedNotice]);
 
-  // Parse original PDF pages + restore any non-destructive virtual edits
+  // Parse original PDF metadata instantly + restore non-destructive virtual edits without scanning all pages upfront
   useEffect(() => {
     let active = true;
     let handle: ParsedPdfHandle | null = null;
+    pdfProxyRef.current = null;
+    renderedThumbPagesRef.current.clear();
     setIsParsing(true);
     setLoadError(null);
     setActionError(null);
@@ -154,33 +230,37 @@ export const PdfEditMode: React.FC<PdfEditModeProps> = ({
           return;
         }
         handle = opened;
+        pdfProxyRef.current = opened.pdf;
 
         const count = opened.pdf.numPages;
         originalPageCountRef.current = count;
         setOriginalPageCount(count);
 
-        const ratiosMap: Record<number, number> = {};
         const effectiveSpecs = resolveEffectivePages(
           count,
           documentRecordRef.current.pageEdits
         );
 
-        // Inspect aspect ratios for original pages referenced first, then remaining pages
-        const neededIndices = new Set<number>();
-        for (const spec of effectiveSpecs) {
-          if (spec.kind === 'pdf') neededIndices.add(spec.originalPageIndex);
-        }
-        for (let i = 0; i < count; i++) neededIndices.add(i);
-
+        let defaultRatio = 1.3;
+        let defaultBaseRot = 0;
+        const ratiosMap: Record<number, number> = {};
         const baseRotationByIndex: Record<number, number> = {};
-        for (const pageIdx of neededIndices) {
-          if (!active) return;
-          const pdfPage = await opened.pdf.getPage(pageIdx + 1);
-          if (!active) return;
-          const vp = pdfPage.getViewport({ scale: 1 });
-          const ratio = vp.height / Math.max(1, vp.width);
-          ratiosMap[pageIdx] = Number.isFinite(ratio) && ratio > 0 ? ratio : 1.3;
-          baseRotationByIndex[pageIdx] = pdfPage.rotate || 0;
+        const firstPdfSlot = effectiveSpecs.find((spec) => spec.kind === 'pdf');
+        if (firstPdfSlot && firstPdfSlot.kind === 'pdf') {
+          try {
+            const firstPage = await opened.pdf.getPage(firstPdfSlot.originalPageIndex + 1);
+            if (!active) return;
+            const vp = firstPage.getViewport({ scale: 1 });
+            const ratio = vp.height / Math.max(1, vp.width);
+            if (Number.isFinite(ratio) && ratio > 0) {
+              defaultRatio = ratio;
+            }
+            defaultBaseRot = firstPage.rotate || 0;
+            ratiosMap[firstPdfSlot.originalPageIndex] = defaultRatio;
+            baseRotationByIndex[firstPdfSlot.originalPageIndex] = defaultBaseRot;
+          } catch {
+            // keep safe defaults
+          }
         }
         pdfAspectRatiosRef.current = ratiosMap;
 
@@ -191,8 +271,8 @@ export const PdfEditMode: React.FC<PdfEditModeProps> = ({
               source: {
                 kind: 'pdf',
                 originalPageIndex: spec.originalPageIndex,
-                baseRotation: baseRotationByIndex[spec.originalPageIndex] ?? 0,
-                aspectRatio: ratiosMap[spec.originalPageIndex] ?? 1.3,
+                baseRotation: baseRotationByIndex[spec.originalPageIndex] ?? defaultBaseRot,
+                aspectRatio: ratiosMap[spec.originalPageIndex] ?? defaultRatio,
               },
               addedRotation: spec.addedRotation,
             };
@@ -232,52 +312,6 @@ export const PdfEditMode: React.FC<PdfEditModeProps> = ({
               .catch(() => {});
           }
         }
-
-        // Render PDF thumbnails progressively respecting max-2 concurrency
-        for (let pageIdx = 0; pageIdx < count; pageIdx++) {
-          if (!active) break;
-          await schedulePageRender(
-            () => pageIdx,
-            () => !active,
-            async () => {
-              if (!active) return;
-              const pdfPage = await opened.pdf.getPage(pageIdx + 1);
-              if (!active) return;
-              const baseVp = pdfPage.getViewport({ scale: 1 });
-              const targetMaxEdge = 320;
-              const scale = Math.min(
-                1.5,
-                targetMaxEdge / Math.max(1, baseVp.width, baseVp.height)
-              );
-              const vp = pdfPage.getViewport({ scale });
-              const canvas = document.createElement('canvas');
-              canvas.width = Math.max(1, Math.round(vp.width));
-              canvas.height = Math.max(1, Math.round(vp.height));
-              const ctx = canvas.getContext('2d', { alpha: false });
-              if (!ctx) return;
-              ctx.fillStyle = '#FFFFFF';
-              ctx.fillRect(0, 0, canvas.width, canvas.height);
-
-              const renderTask = pdfPage.render({
-                canvasContext: ctx,
-                canvas,
-                viewport: vp,
-              });
-              await renderTask.promise;
-              if (!active) {
-                canvas.width = 0;
-                canvas.height = 0;
-                return;
-              }
-              const dataUrl = canvas.toDataURL('image/jpeg', 0.84);
-              canvas.width = 0;
-              canvas.height = 0;
-              if (active) {
-                setThumbnails((prev) => ({ ...prev, [pageIdx]: dataUrl }));
-              }
-            }
-          );
-        }
       } catch (err) {
         if (active) {
           console.error('Failed to open PDF for editing:', err);
@@ -289,11 +323,93 @@ export const PdfEditMode: React.FC<PdfEditModeProps> = ({
 
     return () => {
       active = false;
+      pdfProxyRef.current = null;
+      renderedThumbPagesRef.current.clear();
       if (handle) {
         handle.dispose().catch(() => {});
       }
     };
   }, [pdfSource, onLoadImageAssetUrl, revokeCreatedUrls]);
+
+  const requestThumbnailRender = useCallback((pageIdx: number) => {
+    const proxy = pdfProxyRef.current;
+    if (!proxy || renderedThumbPagesRef.current.has(pageIdx)) return;
+    renderedThumbPagesRef.current.add(pageIdx);
+
+    void schedulePageRender(
+      () => pageIdx,
+      () => pdfProxyRef.current !== proxy,
+      async () => {
+        if (pdfProxyRef.current !== proxy) return;
+        const pdfPage = await proxy.getPage(pageIdx + 1);
+        if (pdfProxyRef.current !== proxy) return;
+
+        const baseVp = pdfPage.getViewport({ scale: 1 });
+        const ratio = baseVp.height / Math.max(1, baseVp.width);
+        const safeRatio = Number.isFinite(ratio) && ratio > 0 ? ratio : 1.3;
+        const pageRotate = pdfPage.rotate || 0;
+        pdfAspectRatiosRef.current[pageIdx] = safeRatio;
+
+        setPages((prev) => {
+          let changed = false;
+          const next = prev.map((p) => {
+            if (
+              p.source.kind === 'pdf' &&
+              p.source.originalPageIndex === pageIdx &&
+              (Math.abs(p.source.aspectRatio - safeRatio) > 0.02 ||
+                p.source.baseRotation !== pageRotate)
+            ) {
+              changed = true;
+              return {
+                ...p,
+                source: {
+                  ...p.source,
+                  aspectRatio: safeRatio,
+                  baseRotation: pageRotate,
+                },
+              };
+            }
+            return p;
+          });
+          return changed ? next : prev;
+        });
+
+        const targetMaxEdge = 280;
+        const scale = Math.min(
+          1.35,
+          targetMaxEdge / Math.max(1, baseVp.width, baseVp.height)
+        );
+        const vp = pdfPage.getViewport({ scale });
+        const canvas = document.createElement('canvas');
+        canvas.width = Math.max(1, Math.round(vp.width));
+        canvas.height = Math.max(1, Math.round(vp.height));
+        const ctx = canvas.getContext('2d', { alpha: false });
+        if (!ctx) return;
+        ctx.fillStyle = '#FFFFFF';
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+        const renderTask = pdfPage.render({
+          canvasContext: ctx,
+          canvas,
+          viewport: vp,
+        });
+        await renderTask.promise;
+        if (pdfProxyRef.current !== proxy) {
+          canvas.width = 0;
+          canvas.height = 0;
+          return;
+        }
+        const dataUrl = canvas.toDataURL('image/jpeg', 0.8);
+        canvas.width = 0;
+        canvas.height = 0;
+        if (pdfProxyRef.current === proxy) {
+          setThumbnails((prev) => ({ ...prev, [pageIdx]: dataUrl }));
+        }
+      }
+    ).catch(() => {
+      renderedThumbPagesRef.current.delete(pageIdx);
+    });
+  }, []);
 
   const isDirty = useMemo(() => {
     const base = baselinePagesRef.current;
@@ -472,7 +588,7 @@ export const PdfEditMode: React.FC<PdfEditModeProps> = ({
     }
   };
 
-  const displayName = getPdfDisplayName(documentRecord.name);
+  const displayName = splitParentAndBaseName(documentRecord.name).baseName;
 
   return (
     <>
@@ -481,9 +597,9 @@ export const PdfEditMode: React.FC<PdfEditModeProps> = ({
         data-orientation="portrait"
         className="fixed inset-0 z-50 bg-neutral-950 text-slate-100 flex flex-col overflow-hidden"
       >
-        {/* Top Header (56px fixed) */}
-        <header className="h-14 shrink-0 border-b border-slate-800/80 bg-slate-950/95 px-3 sm:px-5 flex items-center justify-between gap-2">
-          <div className="flex items-center gap-2 min-w-0">
+        {/* Top Header */}
+        <header className="min-h-14 py-2 shrink-0 border-b border-slate-800/80 bg-slate-950/95 px-3 sm:px-5 flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2 min-w-0 flex-1">
             <button
               type="button"
               onClick={handleRequestBack}
@@ -494,10 +610,10 @@ export const PdfEditMode: React.FC<PdfEditModeProps> = ({
               <span className="hidden sm:inline">{returnTargetLabel}</span>
             </button>
 
-            <div className="min-w-0">
+            <div className="min-w-0 flex-1">
               <h1
                 title={documentRecord.name}
-                className="font-display text-sm font-bold text-white truncate"
+                className="font-display text-sm font-bold text-white break-words leading-snug"
               >
                 {displayName}
               </h1>
@@ -679,7 +795,17 @@ export const PdfEditMode: React.FC<PdfEditModeProps> = ({
                         aria-pressed={isSelected}
                         className="relative w-full aspect-square p-2.5 bg-neutral-900/90 flex items-center justify-center overflow-hidden focus-visible:outline-2 focus-visible:outline-amber-400"
                       >
-                        {thumbUrl ? (
+                        {page.source.kind === 'pdf' ? (
+                          <LazyEditThumb
+                            originalPageIndex={page.source.originalPageIndex}
+                            pageNumberLabel={idx + 1}
+                            thumbUrl={thumbUrl}
+                            widthPct={widthPct}
+                            heightPct={heightPct}
+                            addedRotation={page.addedRotation}
+                            onRequestRender={requestThumbnailRender}
+                          />
+                        ) : thumbUrl ? (
                           <img
                             src={thumbUrl}
                             alt={`Page ${idx + 1} preview`}
@@ -693,7 +819,7 @@ export const PdfEditMode: React.FC<PdfEditModeProps> = ({
                           />
                         ) : (
                           <span className="text-[11px] font-mono-num text-slate-500">
-                            Rendering...
+                            Loading image...
                           </span>
                         )}
                       </button>

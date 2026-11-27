@@ -338,5 +338,5 @@ export function serializeFolderMetadata(
     updatedAt: now,
     documents: mergedDocs,
   };
-  return JSON.stringify(payload, null, 2);
+  return JSON.stringify(payload);
 }

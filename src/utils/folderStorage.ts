@@ -127,6 +127,26 @@ export async function verifyFolderPermission(
   return false;
 }
 
+async function mapWithConcurrency<T, R>(
+  items: T[],
+  concurrency: number,
+  worker: (item: T, index: number) => Promise<R>
+): Promise<R[]> {
+  if (items.length === 0) return [];
+  const results = new Array<R>(items.length);
+  let cursor = 0;
+  const count = Math.min(Math.max(1, concurrency), items.length);
+  const runners = Array.from({ length: count }, async () => {
+    while (true) {
+      const idx = cursor++;
+      if (idx >= items.length) break;
+      results[idx] = await worker(items[idx], idx);
+    }
+  });
+  await Promise.all(runners);
+  return results;
+}
+
 export interface FolderScanResult {
   folderName: string;
   documents: PdfDocumentRecord[];
@@ -139,31 +159,27 @@ export interface FolderScanResult {
 export async function scanFolderHandle(
   dirHandle: FileSystemDirectoryHandleWithPerms
 ): Promise<FolderScanResult> {
-  const rawPdfFiles: Array<{ relPath: string; file: File }> = [];
+  const rawPdfEntries: Array<{ relPath: string; fileHandle: FileSystemFileHandle }> = [];
   const fileHandlesByName: Record<string, FileSystemFileHandle> = {};
   const dirHandlesByPath: Record<string, FileSystemDirectoryHandleWithPerms> = {
     '': dirHandle,
   };
   const subfoldersSet = new Set<string>();
-  let rawMetadataText: string | null = null;
+  let metadataHandle: FileSystemFileHandle | null = null;
 
   const walkDirectory = async (
     currentDir: FileSystemDirectoryHandleWithPerms,
     prefixPath: string
-  ) => {
+  ): Promise<void> => {
+    const childDirs: Array<{ subPath: string; subDirHandle: FileSystemDirectoryHandleWithPerms }> = [];
+
     for await (const entry of currentDir.values()) {
       if (
         prefixPath === '' &&
         entry.kind === 'file' &&
         entry.name === FOLDER_DATA_FILENAME
       ) {
-        const fileHandle = entry as FileSystemFileHandle;
-        try {
-          const metaFile = await fileHandle.getFile();
-          rawMetadataText = await metaFile.text();
-        } catch {
-          rawMetadataText = null;
-        }
+        metadataHandle = entry as FileSystemFileHandle;
         continue;
       }
 
@@ -177,37 +193,81 @@ export async function scanFolderHandle(
         const subDirHandle = entry as FileSystemDirectoryHandleWithPerms;
         subfoldersSet.add(subPath);
         dirHandlesByPath[subPath] = subDirHandle;
-        await walkDirectory(subDirHandle, subPath);
+        childDirs.push({ subPath, subDirHandle });
         continue;
       }
 
       if (entry.kind === 'file' && entry.name.toLowerCase().endsWith('.pdf')) {
         const fileHandle = entry as FileSystemFileHandle;
-        const file = await fileHandle.getFile();
         const relPath = joinRelativePath(prefixPath, entry.name);
-        rawPdfFiles.push({ relPath, file });
+        rawPdfEntries.push({ relPath, fileHandle });
         fileHandlesByName[relPath] = fileHandle;
       }
     }
+
+    if (childDirs.length > 0) {
+      await mapWithConcurrency(childDirs, 6, (child) =>
+        walkDirectory(child.subDirHandle, child.subPath)
+      );
+    }
   };
 
-  await walkDirectory(dirHandle, '');
+  const metadataPromise = (async (): Promise<string | null> => {
+    try {
+      const fh = await dirHandle.getFileHandle(FOLDER_DATA_FILENAME, { create: false });
+      const metaFile = await fh.getFile();
+      return await metaFile.text();
+    } catch {
+      return null;
+    }
+  })();
+
+  const [, initialMetaText] = await Promise.all([
+    walkDirectory(dirHandle, ''),
+    metadataPromise,
+  ]);
+
+  let rawMetadataText = initialMetaText;
+  if (rawMetadataText === null && metadataHandle) {
+    try {
+      const metaFile = await (metadataHandle as FileSystemFileHandle).getFile();
+      rawMetadataText = await metaFile.text();
+    } catch {
+      rawMetadataText = null;
+    }
+  }
 
   const parsedMeta = parseFolderMetadata(rawMetadataText);
-  const pdfEntries: FolderPdfEntry[] = await Promise.all(
-    rawPdfFiles.map(async ({ relPath, file }) => {
+  const presentNames = new Set(rawPdfEntries.map((item) => item.relPath));
+  const hasUnclaimedMeta = Object.keys(parsedMeta.documents).some(
+    (key) => !presentNames.has(key)
+  );
+
+  // Read File metadata with bounded concurrency; only hash file bytes when needed to match moved/renamed PDFs
+  const rawPdfFiles = await mapWithConcurrency(rawPdfEntries, 8, async ({ relPath, fileHandle }) => {
+    const file = await fileHandle.getFile();
+    return { relPath, file };
+  });
+
+  const pdfEntries: FolderPdfEntry[] = await mapWithConcurrency(
+    rawPdfFiles,
+    4,
+    async ({ relPath, file }) => {
       const existing = parsedMeta.documents[relPath];
-      const contentHash =
-        existing?.contentHash && existing.fileSize === file.size
-          ? existing.contentHash
-          : await computeBlobFingerprint(file);
+      let contentHash: string | undefined = existing?.contentHash;
+      if (existing && existing.fileSize !== file.size) {
+        contentHash = undefined;
+      }
+      if (!existing && hasUnclaimedMeta) {
+        contentHash = await computeBlobFingerprint(file);
+      }
       return {
         name: relPath,
         fileSize: file.size,
         lastModified: file.lastModified,
         contentHash,
       };
-    })
+    }
   );
 
   const { activeDocuments, metadata } = mergeFolderPdfsWithMetadata(pdfEntries, parsedMeta);
@@ -418,20 +478,30 @@ export async function scanFallbackDirectoryFiles(fileList: FileList): Promise<{
   }
 
   const parsedMeta = parseFolderMetadata(rawMetaText);
-  const pdfEntries: FolderPdfEntry[] = await Promise.all(
-    rawPdfFiles.map(async ({ relPath, file }) => {
+  const presentNames = new Set(rawPdfFiles.map((item) => item.relPath));
+  const hasUnclaimedMeta = Object.keys(parsedMeta.documents).some(
+    (key) => !presentNames.has(key)
+  );
+
+  const pdfEntries: FolderPdfEntry[] = await mapWithConcurrency(
+    rawPdfFiles,
+    4,
+    async ({ relPath, file }) => {
       const existing = parsedMeta.documents[relPath];
-      const contentHash =
-        existing?.contentHash && existing.fileSize === file.size
-          ? existing.contentHash
-          : await computeBlobFingerprint(file);
+      let contentHash: string | undefined = existing?.contentHash;
+      if (existing && existing.fileSize !== file.size) {
+        contentHash = undefined;
+      }
+      if (!existing && hasUnclaimedMeta) {
+        contentHash = await computeBlobFingerprint(file);
+      }
       return {
         name: relPath,
         fileSize: file.size,
         lastModified: file.lastModified,
         contentHash,
       };
-    })
+    }
   );
 
   const { activeDocuments, metadata } = mergeFolderPdfsWithMetadata(pdfEntries, parsedMeta);

@@ -33,6 +33,7 @@ import {
 } from '../utils/highlightFilter';
 import { openPdfHandle, type LoadedPdfProxy, type ParsedPdfHandle } from '../utils/pdfLoader';
 import { getImagePageAspectRatio, resolveEffectivePages } from '../utils/pdfEditor';
+import { splitParentAndBaseName } from '../utils/folderTree';
 import {
   captureScrollAnchor,
   computePageJumpScrollTop,
@@ -174,7 +175,7 @@ export const LandscapeReader: React.FC<LandscapeReaderProps> = ({
   const [currentPageIndex, setCurrentPageIndex] = useState<number>(0);
   const [visibleRange, setVisibleRange] = useState<{ start: number; end: number }>({
     start: 0,
-    end: 3,
+    end: 1,
   });
   const [isPageNavOpen, setIsPageNavOpen] = useState(false);
   const [pageJumpInput, setPageJumpInput] = useState('');
@@ -324,7 +325,7 @@ export const LandscapeReader: React.FC<LandscapeReaderProps> = ({
     setPageAspectRatios({});
     setLoadError(null);
     setCurrentPageIndex(0);
-    setVisibleRange({ start: 0, end: 3 });
+    setVisibleRange({ start: 0, end: 1 });
     setIsPageNavOpen(false);
     setIsFilterOpen(false);
     setIsColorPickerOpen(false);
@@ -451,7 +452,7 @@ export const LandscapeReader: React.FC<LandscapeReaderProps> = ({
       if (!el || layoutList.length === 0) return;
 
       const st = el.scrollTop;
-      const win = computeVisiblePageWindow(layoutList, st, vpH, 2);
+      const win = computeVisiblePageWindow(layoutList, st, vpH, 1);
       const focusIdx = findPageIndexAtOffset(layoutList, st + vpH * 0.35);
 
       currentPageIndexRef.current = focusIdx;
@@ -1034,7 +1035,11 @@ export const LandscapeReader: React.FC<LandscapeReaderProps> = ({
             <div
               role="dialog"
               aria-label="Page scrubber and quick jump"
-              className="absolute bottom-11 left-0 w-72 sm:w-80 bg-slate-900/98 backdrop-blur-md border border-slate-700 rounded-xl shadow-2xl p-3.5 z-40 space-y-3"
+              style={{
+                maxHeight: `${Math.max(160, landscapeHeight - 110)}px`,
+                maxWidth: `${Math.max(240, landscapeWidth - 24)}px`,
+              }}
+              className="absolute bottom-11 left-0 w-72 sm:w-80 bg-slate-900/98 backdrop-blur-md border border-slate-700 rounded-xl shadow-2xl p-3.5 z-40 space-y-3 overflow-y-auto"
             >
               <div className="flex items-center justify-between">
                 <span className="text-xs font-semibold text-white font-mono-num">
@@ -1629,7 +1634,11 @@ export const LandscapeReader: React.FC<LandscapeReaderProps> = ({
               <div
                 role="dialog"
                 aria-label="20 highlight colors"
-                className="absolute right-0 bottom-12 w-60 bg-slate-900/98 backdrop-blur-md border border-slate-700 rounded-xl shadow-2xl p-3 z-50 space-y-2.5"
+                style={{
+                  maxHeight: `${Math.max(160, landscapeHeight - 72)}px`,
+                  maxWidth: `${Math.max(220, landscapeWidth - 24)}px`,
+                }}
+                className="absolute right-0 bottom-12 w-60 bg-slate-900/98 backdrop-blur-md border border-slate-700 rounded-xl shadow-2xl p-3 z-50 space-y-2.5 overflow-y-auto"
               >
                 <div className="flex items-center justify-between text-xs text-slate-300">
                   <span className="font-medium">Highlight Color</span>
@@ -1695,43 +1704,58 @@ export const LandscapeReader: React.FC<LandscapeReaderProps> = ({
               <div
                 role="dialog"
                 aria-label="Reader controls menu"
-                className="absolute right-0 bottom-12 w-72 sm:w-80 bg-slate-900/98 backdrop-blur-md border border-slate-700 rounded-xl shadow-2xl p-4 z-50 space-y-4"
+                style={{
+                  maxHeight: `${Math.max(180, landscapeHeight - 72)}px`,
+                  maxWidth: `${Math.max(240, landscapeWidth - 24)}px`,
+                }}
+                className="absolute right-0 bottom-12 w-72 sm:w-80 bg-slate-900/98 backdrop-blur-md border border-slate-700 rounded-xl shadow-2xl z-50 flex flex-col overflow-hidden"
               >
-                {/* Header Row: Back to Folder + Fullscreen + Close */}
-                <div className="flex items-center justify-between gap-2 pb-3 border-b border-slate-800">
-                  <button
-                    type="button"
-                    onClick={handleExit}
-                    className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-slate-200 bg-slate-800 hover:bg-slate-700 rounded-lg transition-colors"
-                  >
-                    <ArrowLeft className="w-3.5 h-3.5" aria-hidden="true" />
-                    <span>Library</span>
-                  </button>
+                {/* Pinned Header Row: Back to Folder + Fullscreen + Close + Full PDF Filename */}
+                <div className="shrink-0 px-4 pt-3.5 pb-2.5 border-b border-slate-800 space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <button
+                      type="button"
+                      onClick={handleExit}
+                      className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-slate-200 bg-slate-800 hover:bg-slate-700 rounded-lg transition-colors"
+                    >
+                      <ArrowLeft className="w-3.5 h-3.5" aria-hidden="true" />
+                      <span>Library</span>
+                    </button>
 
-                  <div className="flex items-center gap-1">
-                    <button
-                      type="button"
-                      onClick={toggleFullscreen}
-                      aria-label={isFullscreen ? 'Exit fullscreen' : 'Enter fullscreen'}
-                      className="p-1.5 text-slate-300 hover:text-white hover:bg-slate-800 rounded-md transition-colors"
-                    >
-                      {isFullscreen ? (
-                        <Minimize2 className="w-4 h-4" aria-hidden="true" />
-                      ) : (
-                        <Maximize2 className="w-4 h-4" aria-hidden="true" />
-                      )}
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setIsMenuOpen(false)}
-                      aria-label="Close menu"
-                      className="p-1.5 text-slate-400 hover:text-white hover:bg-slate-800 rounded-md transition-colors"
-                    >
-                      <X className="w-3.5 h-3.5" aria-hidden="true" />
-                    </button>
+                    <div className="flex items-center gap-1">
+                      <button
+                        type="button"
+                        onClick={toggleFullscreen}
+                        aria-label={isFullscreen ? 'Exit fullscreen' : 'Enter fullscreen'}
+                        className="p-1.5 text-slate-300 hover:text-white hover:bg-slate-800 rounded-md transition-colors"
+                      >
+                        {isFullscreen ? (
+                          <Minimize2 className="w-4 h-4" aria-hidden="true" />
+                        ) : (
+                          <Maximize2 className="w-4 h-4" aria-hidden="true" />
+                        )}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setIsMenuOpen(false)}
+                        aria-label="Close menu"
+                        className="p-1.5 text-slate-400 hover:text-white hover:bg-slate-800 rounded-md transition-colors"
+                      >
+                        <X className="w-3.5 h-3.5" aria-hidden="true" />
+                      </button>
+                    </div>
                   </div>
+                  <p
+                    data-testid="reader-menu-pdf-name"
+                    title={documentRecord.name}
+                    className="text-xs font-semibold text-white break-words leading-snug"
+                  >
+                    {splitParentAndBaseName(documentRecord.name).baseName}
+                  </p>
                 </div>
 
+                {/* Scrollable Controls Body */}
+                <div className="flex-1 min-h-0 overflow-y-auto p-4 space-y-4">
                 {/* Variant Actions & Image Attachment */}
                 <div className="space-y-2">
                   <div className="flex items-center justify-between text-xs text-slate-400">
@@ -1874,6 +1898,7 @@ export const LandscapeReader: React.FC<LandscapeReaderProps> = ({
                   </label>
 
                   <PWAInstallButton className="w-full inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-100 bg-slate-800 hover:bg-slate-700 border border-slate-700 rounded-lg transition-colors whitespace-nowrap" />
+                </div>
                 </div>
               </div>
             )}
