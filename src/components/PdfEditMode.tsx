@@ -12,19 +12,21 @@ import {
   Save,
   Trash2,
 } from 'lucide-react';
-import type { PdfDocumentRecord } from '../types/pdf';
+import type { PdfDocumentRecord, VirtualPageSpec } from '../types/pdf';
 import { getPdfDisplayName } from '../utils/folderTree';
 import { openPdfHandle, schedulePageRender, type ParsedPdfHandle } from '../utils/pdfLoader';
 import {
-  buildEditedPdfBytes,
+  buildVirtualPageSpecsFromEditable,
+  createDefaultVirtualPages,
   insertEditablePages,
+  isPagePlanEqualToOriginal,
   moveEditablePage,
   prepareImageForPdfPage,
   remapDocumentAnnotations,
   removeEditablePageAt,
+  resolveEffectivePages,
   rotateEditablePage,
   type EditablePdfPage,
-  type RotationDelta,
 } from '../utils/pdfEditor';
 import { createId } from '../utils/variants';
 import { CameraCropModal } from './CameraCropModal';
@@ -34,8 +36,12 @@ interface PdfEditModeProps {
   pdfSource: Blob | Uint8Array;
   returnTargetLabel?: string;
   onBack: () => void;
-  onSaveEditedPdf: (
-    rebuiltBytes: Uint8Array,
+  onSaveImageAsset: (
+    file: File
+  ) => Promise<{ assetFileName: string; originalName: string; mimeType: string }>;
+  onLoadImageAssetUrl: (assetFileName: string) => Promise<string | null>;
+  onApplyPageEdits: (
+    nextPageEdits: VirtualPageSpec[] | undefined,
     updatedDocument: PdfDocumentRecord
   ) => Promise<void>;
 }
@@ -64,16 +70,22 @@ export const PdfEditMode: React.FC<PdfEditModeProps> = ({
   pdfSource,
   returnTargetLabel = 'Library',
   onBack,
-  onSaveEditedPdf,
+  onSaveImageAsset,
+  onLoadImageAssetUrl,
+  onApplyPageEdits,
 }) => {
   const imageInputRef = useRef<HTMLInputElement>(null);
   const createdObjectUrlsRef = useRef<Set<string>>(new Set());
   const baselinePagesRef = useRef<EditablePdfPage[]>([]);
+  const originalPageCountRef = useRef<number>(0);
+  const pdfAspectRatiosRef = useRef<Record<number, number>>({});
   const documentRecordRef = useRef<PdfDocumentRecord>(documentRecord);
   documentRecordRef.current = documentRecord;
 
   const [pages, setPages] = useState<EditablePdfPage[]>([]);
+  const [originalPageCount, setOriginalPageCount] = useState<number>(0);
   const [thumbnails, setThumbnails] = useState<Record<number, string>>({});
+  const [savedAssetUrls, setSavedAssetUrls] = useState<Record<string, string>>({});
   const [selectedPageId, setSelectedPageId] = useState<string | null>(null);
   const [draggedIndex, setDraggedIndex] = useState<number | null>(null);
   const [dragOverIndex, setDragOverIndex] = useState<number | null>(null);
@@ -94,7 +106,7 @@ export const PdfEditMode: React.FC<PdfEditModeProps> = ({
     createdObjectUrlsRef.current.clear();
   }, []);
 
-  // Ensure Edit Mode always runs cleanly upright in Portrait/responsive mode (no fullscreen landscape lock)
+  // Always run Edit Mode upright in Portrait/responsive mode (no fullscreen landscape lock)
   useEffect(() => {
     try {
       if (document.fullscreenElement) {
@@ -121,7 +133,7 @@ export const PdfEditMode: React.FC<PdfEditModeProps> = ({
     return () => window.clearTimeout(timer);
   }, [savedNotice]);
 
-  // Parse PDF pages and progressively render thumbnails via renderQueue
+  // Parse original PDF pages + restore any non-destructive virtual edits
   useEffect(() => {
     let active = true;
     let handle: ParsedPdfHandle | null = null;
@@ -129,6 +141,7 @@ export const PdfEditMode: React.FC<PdfEditModeProps> = ({
     setLoadError(null);
     setActionError(null);
     setThumbnails({});
+    setSavedAssetUrls({});
     setSelectedPageId(null);
     setConfirmDiscardOpen(false);
     revokeCreatedUrls();
@@ -143,31 +156,84 @@ export const PdfEditMode: React.FC<PdfEditModeProps> = ({
         handle = opened;
 
         const count = opened.pdf.numPages;
-        const initialPages: EditablePdfPage[] = [];
+        originalPageCountRef.current = count;
+        setOriginalPageCount(count);
 
-        for (let pageIdx = 0; pageIdx < count; pageIdx++) {
+        const ratiosMap: Record<number, number> = {};
+        const effectiveSpecs = resolveEffectivePages(
+          count,
+          documentRecordRef.current.pageEdits
+        );
+
+        // Inspect aspect ratios for original pages referenced first, then remaining pages
+        const neededIndices = new Set<number>();
+        for (const spec of effectiveSpecs) {
+          if (spec.kind === 'pdf') neededIndices.add(spec.originalPageIndex);
+        }
+        for (let i = 0; i < count; i++) neededIndices.add(i);
+
+        const baseRotationByIndex: Record<number, number> = {};
+        for (const pageIdx of neededIndices) {
+          if (!active) return;
           const pdfPage = await opened.pdf.getPage(pageIdx + 1);
           if (!active) return;
           const vp = pdfPage.getViewport({ scale: 1 });
-          const aspectRatio = vp.height / Math.max(1, vp.width);
-          initialPages.push({
-            id: `pdf-p-${pageIdx}`,
-            source: {
-              kind: 'pdf',
-              originalPageIndex: pageIdx,
-              baseRotation: pdfPage.rotate || 0,
-              aspectRatio: Number.isFinite(aspectRatio) && aspectRatio > 0 ? aspectRatio : 1.3,
-            },
-            addedRotation: 0,
-          });
+          const ratio = vp.height / Math.max(1, vp.width);
+          ratiosMap[pageIdx] = Number.isFinite(ratio) && ratio > 0 ? ratio : 1.3;
+          baseRotationByIndex[pageIdx] = pdfPage.rotate || 0;
         }
+        pdfAspectRatiosRef.current = ratiosMap;
+
+        const initialPages: EditablePdfPage[] = effectiveSpecs.map((spec) => {
+          if (spec.kind === 'pdf') {
+            return {
+              id: spec.id,
+              source: {
+                kind: 'pdf',
+                originalPageIndex: spec.originalPageIndex,
+                baseRotation: baseRotationByIndex[spec.originalPageIndex] ?? 0,
+                aspectRatio: ratiosMap[spec.originalPageIndex] ?? 1.3,
+              },
+              addedRotation: spec.addedRotation,
+            };
+          }
+          return {
+            id: spec.id,
+            source: {
+              kind: 'image',
+              fileName: spec.originalName,
+              previewUrl: '',
+              assetFileName: spec.assetFileName,
+              mimeType: spec.mimeType,
+              width: spec.width,
+              height: spec.height,
+            },
+            addedRotation: spec.addedRotation,
+          };
+        });
 
         if (!active) return;
         baselinePagesRef.current = initialPages;
         setPages(initialPages);
         setIsParsing(false);
 
-        // Render page thumbnails cleanly in background respecting max-2 concurrency
+        // Load preview URLs for previously saved virtual image pages
+        for (const spec of effectiveSpecs) {
+          if (spec.kind === 'image') {
+            onLoadImageAssetUrl(spec.assetFileName)
+              .then((url) => {
+                if (active && url) {
+                  setSavedAssetUrls((prev) => ({
+                    ...prev,
+                    [spec.assetFileName]: url,
+                  }));
+                }
+              })
+              .catch(() => {});
+          }
+        }
+
+        // Render PDF thumbnails progressively respecting max-2 concurrency
         for (let pageIdx = 0; pageIdx < count; pageIdx++) {
           if (!active) break;
           await schedulePageRender(
@@ -215,7 +281,7 @@ export const PdfEditMode: React.FC<PdfEditModeProps> = ({
       } catch (err) {
         if (active) {
           console.error('Failed to open PDF for editing:', err);
-          setLoadError('Unable to load this PDF for editing. It may be encrypted or corrupted.');
+          setLoadError('Unable to load this PDF for editing.');
           setIsParsing(false);
         }
       }
@@ -227,7 +293,7 @@ export const PdfEditMode: React.FC<PdfEditModeProps> = ({
         handle.dispose().catch(() => {});
       }
     };
-  }, [pdfSource, revokeCreatedUrls]);
+  }, [pdfSource, onLoadImageAssetUrl, revokeCreatedUrls]);
 
   const isDirty = useMemo(() => {
     const base = baselinePagesRef.current;
@@ -241,6 +307,11 @@ export const PdfEditMode: React.FC<PdfEditModeProps> = ({
     }
     return false;
   }, [pages]);
+
+  const isModifiedFromOriginal = useMemo(() => {
+    if (originalPageCount <= 0) return false;
+    return !isPagePlanEqualToOriginal(pages, originalPageCount);
+  }, [pages, originalPageCount]);
 
   const selectedIndex = useMemo(
     () => (selectedPageId ? pages.findIndex((p) => p.id === selectedPageId) : -1),
@@ -306,6 +377,28 @@ export const PdfEditMode: React.FC<PdfEditModeProps> = ({
     setConfirmDiscardOpen(false);
   };
 
+  const handleRestoreOriginal = () => {
+    const count = originalPageCountRef.current;
+    if (count <= 0) return;
+    const defaultSpecs = createDefaultVirtualPages(count);
+    const restored: EditablePdfPage[] = defaultSpecs.map((spec) => ({
+      id: spec.id,
+      source: {
+        kind: 'pdf',
+        originalPageIndex: spec.kind === 'pdf' ? spec.originalPageIndex : 0,
+        baseRotation: 0,
+        aspectRatio:
+          spec.kind === 'pdf'
+            ? (pdfAspectRatiosRef.current[spec.originalPageIndex] ?? 1.3)
+            : 1.3,
+      },
+      addedRotation: 0,
+    }));
+    setPages(restored);
+    setSelectedPageId(null);
+    setActionError(null);
+  };
+
   const handleRequestBack = () => {
     if (isDirty && !confirmDiscardOpen) {
       setConfirmDiscardOpen(true);
@@ -319,22 +412,60 @@ export const PdfEditMode: React.FC<PdfEditModeProps> = ({
     setActionError(null);
     setIsSaving(true);
     try {
-      const originalBytes =
-        pdfSource instanceof Uint8Array
-          ? pdfSource
-          : new Uint8Array(await pdfSource.arrayBuffer());
-      const rebuiltBytes = await buildEditedPdfBytes(originalBytes, pages);
-      const remappedDoc = remapDocumentAnnotations(documentRecordRef.current, pages);
-      await onSaveEditedPdf(rebuiltBytes, {
+      const savedAssetByPageId: Record<string, string> = {};
+      const nextPagesWithSavedAssets: EditablePdfPage[] = [];
+      const newAssetUrls: Record<string, string> = {};
+
+      for (const page of pages) {
+        if (page.source.kind === 'image' && !page.source.assetFileName && page.source.pendingFile) {
+          const saved = await onSaveImageAsset(page.source.pendingFile);
+          savedAssetByPageId[page.id] = saved.assetFileName;
+          newAssetUrls[saved.assetFileName] = page.source.previewUrl;
+          nextPagesWithSavedAssets.push({
+            ...page,
+            source: {
+              ...page.source,
+              assetFileName: saved.assetFileName,
+              pendingFile: undefined,
+            },
+          });
+        } else {
+          nextPagesWithSavedAssets.push(page);
+        }
+      }
+
+      if (Object.keys(newAssetUrls).length > 0) {
+        setSavedAssetUrls((prev) => ({ ...prev, ...newAssetUrls }));
+      }
+
+      const nextVirtualPages = buildVirtualPageSpecsFromEditable(
+        nextPagesWithSavedAssets,
+        savedAssetByPageId
+      );
+      const remappedDoc = remapDocumentAnnotations(
+        documentRecordRef.current,
+        baselinePagesRef.current,
+        nextVirtualPages
+      );
+      const equalToOriginal = isPagePlanEqualToOriginal(
+        nextVirtualPages,
+        originalPageCountRef.current
+      );
+      const nextPageEdits = equalToOriginal ? undefined : nextVirtualPages;
+
+      await onApplyPageEdits(nextPageEdits, {
         ...remappedDoc,
-        fileSize: rebuiltBytes.byteLength,
+        pageEdits: nextPageEdits,
       });
-      setSavedNotice('PDF saved');
+
+      baselinePagesRef.current = nextPagesWithSavedAssets;
+      setPages(nextPagesWithSavedAssets);
+      setSavedNotice('Saved');
       setConfirmDiscardOpen(false);
     } catch (err) {
-      console.error('Failed saving edited PDF:', err);
+      console.error('Failed saving non-destructive PDF edits:', err);
       setActionError(
-        err instanceof Error ? err.message : 'Failed to rebuild and save edited PDF.'
+        err instanceof Error ? err.message : 'Failed to save page edits.'
       );
     } finally {
       setIsSaving(false);
@@ -372,7 +503,7 @@ export const PdfEditMode: React.FC<PdfEditModeProps> = ({
               </h1>
               <p className="text-[11px] text-slate-400 font-mono-num truncate">
                 {pages.length} {pages.length === 1 ? 'page' : 'pages'}
-                {isDirty ? ' · Modified' : savedNotice ? ` · ${savedNotice}` : ''}
+                {isDirty ? ' · Unsaved' : savedNotice ? ` · ${savedNotice}` : ''}
               </p>
             </div>
           </div>
@@ -388,7 +519,7 @@ export const PdfEditMode: React.FC<PdfEditModeProps> = ({
             ) : (
               <Save className="w-3.5 h-3.5" aria-hidden="true" />
             )}
-            <span>{isSaving ? 'Saving...' : 'Save PDF'}</span>
+            <span>{isSaving ? 'Saving...' : 'Save Edits'}</span>
           </button>
         </header>
 
@@ -459,12 +590,21 @@ export const PdfEditMode: React.FC<PdfEditModeProps> = ({
             </div>
           ) : (
             <div className="max-w-5xl mx-auto space-y-3">
-              <div className="flex items-center justify-between gap-2 text-xs text-slate-400 px-0.5">
+              <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-400 px-0.5">
                 <span>
                   {selectedIndex >= 0
                     ? `Page ${selectedIndex + 1} selected · New images insert after page ${selectedIndex + 1}`
-                    : 'Tap a page to set insert position, or reorder and rotate below.'}
+                    : 'Non-destructive edits · Original PDF file stays untouched'}
                 </span>
+                {isModifiedFromOriginal && (
+                  <button
+                    type="button"
+                    onClick={handleRestoreOriginal}
+                    className="text-xs font-medium text-amber-300 hover:text-amber-200 underline underline-offset-2 whitespace-nowrap shrink-0"
+                  >
+                    Restore Original
+                  </button>
+                )}
               </div>
 
               <div
@@ -477,7 +617,10 @@ export const PdfEditMode: React.FC<PdfEditModeProps> = ({
                   const thumbUrl =
                     page.source.kind === 'pdf'
                       ? thumbnails[page.source.originalPageIndex]
-                      : page.source.previewUrl;
+                      : page.source.previewUrl ||
+                        (page.source.assetFileName
+                          ? savedAssetUrls[page.source.assetFileName]
+                          : undefined);
                   const aspectRatio =
                     page.source.kind === 'pdf'
                       ? page.source.aspectRatio

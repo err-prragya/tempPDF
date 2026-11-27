@@ -30,6 +30,28 @@ export interface PdfVariant {
   createdAt: number;
 }
 
+export type RotationDelta = 0 | 90 | 180 | 270;
+
+export interface VirtualPdfPageSpec {
+  id: string;
+  kind: 'pdf';
+  originalPageIndex: number; // 0-indexed page in the untouched original PDF
+  addedRotation: RotationDelta;
+}
+
+export interface VirtualImagePageSpec {
+  id: string;
+  kind: 'image';
+  assetFileName: string; // Stored in .temppdf-assets/ inside the folder
+  originalName: string;
+  mimeType: string;
+  width: number;
+  height: number;
+  addedRotation: RotationDelta;
+}
+
+export type VirtualPageSpec = VirtualPdfPageSpec | VirtualImagePageSpec;
+
 export interface PdfDocumentRecord {
   id: string;
   name: string;
@@ -45,5 +67,6 @@ export interface PdfDocumentRecord {
   activeVariantIndex: number;
   variants: PdfVariant[];
   imagePins?: ImagePin[]; // Universal image pins shared across all variants
+  pageEdits?: VirtualPageSpec[]; // Non-destructive page order, rotations, and inserted image pages
   isSample?: boolean;
 }

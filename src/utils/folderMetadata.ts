@@ -1,6 +1,7 @@
-import type { PdfDocumentRecord } from '../types/pdf';
+import type { PdfDocumentRecord, VirtualPageSpec } from '../types/pdf';
 import { DEFAULT_HIGHLIGHT_COLOR } from './colors';
 import { normalizeHighlightStars } from './highlightFilter';
+import { normalizeRotationDegrees } from './pdfEditor';
 import {
   clampHighlightWidth,
   clampOpacity,
@@ -135,12 +136,62 @@ export function normalizeDocumentRecord(
     cleanVariants.length - 1
   );
 
+  const normalizedPageEdits: VirtualPageSpec[] | undefined = Array.isArray(doc.pageEdits)
+    ? doc.pageEdits
+        .map((slot): VirtualPageSpec | null => {
+          if (!slot || typeof slot !== 'object' || typeof slot.id !== 'string' || !slot.id) {
+            return null;
+          }
+          const addedRotation = normalizeRotationDegrees(
+            typeof slot.addedRotation === 'number' ? slot.addedRotation : 0
+          );
+          if (
+            slot.kind === 'pdf' &&
+            typeof slot.originalPageIndex === 'number' &&
+            Number.isInteger(slot.originalPageIndex) &&
+            slot.originalPageIndex >= 0
+          ) {
+            return {
+              id: slot.id,
+              kind: 'pdf',
+              originalPageIndex: slot.originalPageIndex,
+              addedRotation,
+            };
+          }
+          if (
+            slot.kind === 'image' &&
+            typeof slot.assetFileName === 'string' &&
+            slot.assetFileName
+          ) {
+            return {
+              id: slot.id,
+              kind: 'image',
+              assetFileName: slot.assetFileName,
+              originalName: typeof slot.originalName === 'string' ? slot.originalName : 'Image',
+              mimeType: typeof slot.mimeType === 'string' ? slot.mimeType : 'image/jpeg',
+              width:
+                typeof slot.width === 'number' && slot.width > 0 ? slot.width : 800,
+              height:
+                typeof slot.height === 'number' && slot.height > 0 ? slot.height : 600,
+              addedRotation,
+            };
+          }
+          return null;
+        })
+        .filter((item): item is VirtualPageSpec => item !== null)
+    : undefined;
+
   return {
     id: doc.id || createId('pdf'),
     name: doc.name,
     fileSize: typeof doc.fileSize === 'number' && doc.fileSize > 0 ? doc.fileSize : fallbackFileSize,
     ...(typeof doc.contentHash === 'string' && doc.contentHash ? { contentHash: doc.contentHash } : {}),
-    pageCount: typeof doc.pageCount === 'number' && doc.pageCount > 0 ? doc.pageCount : 1,
+    pageCount:
+      normalizedPageEdits && normalizedPageEdits.length > 0
+        ? normalizedPageEdits.length
+        : typeof doc.pageCount === 'number' && doc.pageCount > 0
+          ? doc.pageCount
+          : 1,
     addedAt: typeof doc.addedAt === 'number' ? doc.addedAt : now,
     greyscale: Boolean(doc.greyscale),
     opacity: typeof doc.opacity === 'number' ? clampOpacity(doc.opacity) : 1,
@@ -153,6 +204,9 @@ export function normalizeDocumentRecord(
     activeVariantIndex,
     variants: cleanVariants,
     imagePins: mergedImagePins,
+    ...(normalizedPageEdits && normalizedPageEdits.length > 0
+      ? { pageEdits: normalizedPageEdits }
+      : {}),
   };
 }
 

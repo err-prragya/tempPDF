@@ -1,7 +1,13 @@
-import { degrees, PDFDocument } from 'pdf-lib';
-import type { HighlightRect, ImagePin, PdfDocumentRecord } from '../types/pdf';
+import type {
+  HighlightRect,
+  ImagePin,
+  PdfDocumentRecord,
+  RotationDelta,
+  VirtualImagePageSpec,
+  VirtualPageSpec,
+} from '../types/pdf';
 
-export type RotationDelta = 0 | 90 | 180 | 270;
+export type { RotationDelta };
 
 export interface PdfOriginalPageSource {
   kind: 'pdf';
@@ -14,8 +20,9 @@ export interface ImagePageSource {
   kind: 'image';
   fileName: string;
   previewUrl: string;
-  format: 'png' | 'jpg';
-  bytes: Uint8Array;
+  assetFileName?: string; // Present once saved in .temppdf-assets/
+  pendingFile?: File; // Present for newly added images awaiting Save
+  mimeType: string;
   width: number;
   height: number;
 }
@@ -41,11 +48,67 @@ export function rotatePageDelta(
   return normalizeRotationDegrees(current + (direction === 'cw' ? 90 : -90));
 }
 
-export function moveEditablePage(
-  pages: EditablePdfPage[],
+export function defaultOriginalSlotId(originalPageIndex: number): string {
+  return `orig-${originalPageIndex}`;
+}
+
+export function createDefaultVirtualPages(numPages: number): VirtualPageSpec[] {
+  const safeCount = Math.max(1, numPages);
+  return Array.from({ length: safeCount }, (_, originalPageIndex) => ({
+    id: defaultOriginalSlotId(originalPageIndex),
+    kind: 'pdf',
+    originalPageIndex,
+    addedRotation: 0,
+  }));
+}
+
+export function resolveEffectivePages(
+  originalNumPages: number,
+  pageEdits?: VirtualPageSpec[]
+): VirtualPageSpec[] {
+  const safeCount = Math.max(1, originalNumPages);
+  if (!Array.isArray(pageEdits) || pageEdits.length === 0) {
+    return createDefaultVirtualPages(safeCount);
+  }
+  const filtered = pageEdits.filter((slot) => {
+    if (slot.kind === 'image') {
+      return Boolean(slot.assetFileName);
+    }
+    return slot.originalPageIndex >= 0 && slot.originalPageIndex < safeCount;
+  });
+  return filtered.length > 0 ? filtered : createDefaultVirtualPages(safeCount);
+}
+
+export function isPagePlanEqualToOriginal(
+  pages: ReadonlyArray<{ kind?: string; source?: { kind: string; originalPageIndex?: number }; originalPageIndex?: number; addedRotation: RotationDelta }>,
+  originalNumPages: number
+): boolean {
+  if (pages.length !== originalNumPages) return false;
+  for (let i = 0; i < originalNumPages; i++) {
+    const item = pages[i];
+    if (!item || item.addedRotation !== 0) return false;
+    const kind = item.source ? item.source.kind : item.kind;
+    const origIdx = item.source ? item.source.originalPageIndex : item.originalPageIndex;
+    if (kind !== 'pdf' || origIdx !== i) return false;
+  }
+  return true;
+}
+
+export function getImagePageAspectRatio(
+  width: number,
+  height: number,
+  addedRotation: RotationDelta
+): number {
+  const w = Math.max(1, width);
+  const h = Math.max(1, height);
+  return addedRotation === 90 || addedRotation === 270 ? w / h : h / w;
+}
+
+export function moveEditablePage<T>(
+  pages: T[],
   fromIndex: number,
   toIndex: number
-): EditablePdfPage[] {
+): T[] {
   if (
     fromIndex < 0 ||
     fromIndex >= pages.length ||
@@ -61,11 +124,11 @@ export function moveEditablePage(
   return next;
 }
 
-export function rotateEditablePage(
-  pages: EditablePdfPage[],
+export function rotateEditablePage<T extends { addedRotation: RotationDelta }>(
+  pages: T[],
   index: number,
   direction: 'cw' | 'ccw'
-): EditablePdfPage[] {
+): T[] {
   if (index < 0 || index >= pages.length) return pages;
   return pages.map((page, i) =>
     i === index
@@ -74,11 +137,11 @@ export function rotateEditablePage(
   );
 }
 
-export function insertEditablePages(
-  pages: EditablePdfPage[],
-  newPages: EditablePdfPage[],
+export function insertEditablePages<T>(
+  pages: T[],
+  newPages: T[],
   afterIndex?: number | null
-): EditablePdfPage[] {
+): T[] {
   if (newPages.length === 0) return pages;
   const next = pages.slice();
   const insertPos =
@@ -89,10 +152,7 @@ export function insertEditablePages(
   return next;
 }
 
-export function removeEditablePageAt(
-  pages: EditablePdfPage[],
-  index: number
-): EditablePdfPage[] {
+export function removeEditablePageAt<T>(pages: T[], index: number): T[] {
   if (pages.length <= 1 || index < 0 || index >= pages.length) return pages;
   return pages.filter((_, i) => i !== index);
 }
@@ -133,7 +193,6 @@ export function rotateHighlightRect(
       yCenter: Math.max(0, Math.min(1, 1 - hl.yCenter)),
     };
   }
-  // 90 / 270 degree rotation: preserve highlight center and compact span
   const centerX = (hl.xStart + hl.xEnd) / 2;
   const rotatedCenter = rotateNormalizedPoint(centerX, hl.yCenter, cwDegrees);
   const halfSpan = Math.min(0.25, Math.max(0.02, hl.heightRatio / 2));
@@ -147,42 +206,57 @@ export function rotateHighlightRect(
 }
 
 /**
- * Remaps existing highlights and universal image pins to match the edited page order,
- * deletions, and per-page rotations.
+ * Non-destructively remaps existing highlights and universal image pins from the previous
+ * displayed slot sequence to the next displayed slot sequence by matching slot IDs and
+ * applying only the net rotation delta.
  */
 export function remapDocumentAnnotations(
   doc: PdfDocumentRecord,
-  finalPages: EditablePdfPage[]
+  previousPages: ReadonlyArray<{ id: string; addedRotation: RotationDelta }>,
+  nextPages: ReadonlyArray<{ id: string; addedRotation: RotationDelta }>
 ): PdfDocumentRecord {
-  const pageMapping = new Map<
-    number,
-    { newPageIndex: number; addedRotation: RotationDelta }
-  >();
-  finalPages.forEach((page, newIdx) => {
-    if (page.source.kind === 'pdf' && !pageMapping.has(page.source.originalPageIndex)) {
-      pageMapping.set(page.source.originalPageIndex, {
-        newPageIndex: newIdx,
-        addedRotation: page.addedRotation,
-      });
+  const prevByIndex = new Map<number, { id: string; addedRotation: RotationDelta }>();
+  previousPages.forEach((slot, idx) => {
+    prevByIndex.set(idx, slot);
+  });
+
+  const nextById = new Map<string, { newPageIndex: number; addedRotation: RotationDelta }>();
+  nextPages.forEach((slot, idx) => {
+    if (!nextById.has(slot.id)) {
+      nextById.set(slot.id, { newPageIndex: idx, addedRotation: slot.addedRotation });
     }
   });
+
+  const mapPageSlot = (oldPageIndex: number) => {
+    const prevSlot = prevByIndex.get(oldPageIndex);
+    if (!prevSlot) return null;
+    const nextSlot = nextById.get(prevSlot.id);
+    if (!nextSlot) return null;
+    const deltaRotation = normalizeRotationDegrees(
+      nextSlot.addedRotation - prevSlot.addedRotation
+    );
+    return {
+      newPageIndex: nextSlot.newPageIndex,
+      deltaRotation,
+    };
+  };
 
   const nextVariants = doc.variants.map((variant) => ({
     ...variant,
     highlights: variant.highlights
       .map((hl) => {
-        const mapped = pageMapping.get(hl.pageIndex);
+        const mapped = mapPageSlot(hl.pageIndex);
         if (!mapped) return null;
-        return rotateHighlightRect(hl, mapped.newPageIndex, mapped.addedRotation);
+        return rotateHighlightRect(hl, mapped.newPageIndex, mapped.deltaRotation);
       })
       .filter((hl): hl is HighlightRect => hl !== null),
   }));
 
   const nextPins: ImagePin[] = (doc.imagePins ?? [])
     .map((pin) => {
-      const mapped = pageMapping.get(pin.pageIndex);
+      const mapped = mapPageSlot(pin.pageIndex);
       if (!mapped) return null;
-      const pos = rotateNormalizedPoint(pin.x, pin.y, mapped.addedRotation);
+      const pos = rotateNormalizedPoint(pin.x, pin.y, mapped.deltaRotation);
       return {
         ...pin,
         pageIndex: mapped.newPageIndex,
@@ -194,69 +268,49 @@ export function remapDocumentAnnotations(
 
   return {
     ...doc,
-    pageCount: finalPages.length,
+    pageCount: nextPages.length,
     variants: nextVariants,
     imagePins: nextPins,
   };
 }
 
-/**
- * Rebuilds a real PDF binary preserving original vector/text pages in any order/rotation
- * and inserting imported or camera-captured PNG/JPG image pages.
- */
-export async function buildEditedPdfBytes(
-  originalPdfBytes: Uint8Array | ArrayBuffer,
-  pages: EditablePdfPage[]
-): Promise<Uint8Array> {
-  if (pages.length === 0) {
-    throw new Error('A PDF must contain at least one page.');
-  }
-
-  const srcDoc = await PDFDocument.load(originalPdfBytes, {
-    ignoreEncryption: true,
-  });
-  const outDoc = await PDFDocument.create();
-
-  for (const item of pages) {
-    if (item.source.kind === 'pdf') {
-      const [copiedPage] = await outDoc.copyPages(srcDoc, [item.source.originalPageIndex]);
-      if (item.addedRotation !== 0) {
-        const currentAngle = copiedPage.getRotation().angle;
-        copiedPage.setRotation(degrees((currentAngle + item.addedRotation) % 360));
-      }
-      outDoc.addPage(copiedPage);
-    } else {
-      const embedded =
-        item.source.format === 'jpg'
-          ? await outDoc.embedJpg(item.source.bytes)
-          : await outDoc.embedPng(item.source.bytes);
-
-      const maxEdgePts = 792;
-      const scale = Math.min(
-        1,
-        maxEdgePts / Math.max(1, item.source.width, item.source.height)
-      );
-      const pageW = Math.max(72, Math.round(item.source.width * scale));
-      const pageH = Math.max(72, Math.round(item.source.height * scale));
-      const page = outDoc.addPage([pageW, pageH]);
-      page.drawImage(embedded, {
-        x: 0,
-        y: 0,
-        width: pageW,
-        height: pageH,
+export function buildVirtualPageSpecsFromEditable(
+  pages: EditablePdfPage[],
+  savedAssetByPageId: Record<string, string>
+): VirtualPageSpec[] {
+  const result: VirtualPageSpec[] = [];
+  for (const page of pages) {
+    if (page.source.kind === 'pdf') {
+      result.push({
+        id: page.id,
+        kind: 'pdf',
+        originalPageIndex: page.source.originalPageIndex,
+        addedRotation: page.addedRotation,
       });
-      if (item.addedRotation !== 0) {
-        page.setRotation(degrees(item.addedRotation));
+    } else {
+      const assetFileName = savedAssetByPageId[page.id] || page.source.assetFileName;
+      if (!assetFileName) {
+        throw new Error(`Missing saved asset for image page "${page.source.fileName}".`);
       }
+      const spec: VirtualImagePageSpec = {
+        id: page.id,
+        kind: 'image',
+        assetFileName,
+        originalName: page.source.fileName,
+        mimeType: page.source.mimeType,
+        width: page.source.width,
+        height: page.source.height,
+        addedRotation: page.addedRotation,
+      };
+      result.push(spec);
     }
   }
-
-  return outDoc.save();
+  return result;
 }
 
 /**
- * Browser helper: converts any browser-readable image File (PNG, JPEG, WebP, GIF, BMP, etc.)
- * into orientation-normalized PNG or JPEG bytes ready for embedding into pdf-lib.
+ * Browser helper: normalizes and caps any imported/captured image into a lightweight File
+ * + preview URL for non-destructive storage inside .temppdf-assets/.
  */
 export async function prepareImageForPdfPage(file: File): Promise<ImagePageSource> {
   const objectUrl = URL.createObjectURL(file);
@@ -271,8 +325,7 @@ export async function prepareImageForPdfPage(file: File): Promise<ImagePageSourc
     const naturalW = Math.max(1, img.naturalWidth || img.width);
     const naturalH = Math.max(1, img.naturalHeight || img.height);
 
-    // Cap high-res camera photos to keep PDF size fast and memory-safe
-    const maxDim = 2000;
+    const maxDim = 1800;
     const scale = Math.min(1, maxDim / Math.max(naturalW, naturalH));
     const targetW = Math.max(1, Math.round(naturalW * scale));
     const targetH = Math.max(1, Math.round(naturalH * scale));
@@ -295,7 +348,7 @@ export async function prepareImageForPdfPage(file: File): Promise<ImagePageSourc
     const outMime = isPng ? 'image/png' : 'image/jpeg';
     const encodedBlob = await new Promise<Blob>((resolve, reject) => {
       canvas.toBlob(
-        (b) => (b ? resolve(b) : reject(new Error('Failed to encode image for PDF.'))),
+        (b) => (b ? resolve(b) : reject(new Error('Failed to encode image for page.'))),
         outMime,
         isPng ? undefined : 0.9
       );
@@ -303,16 +356,18 @@ export async function prepareImageForPdfPage(file: File): Promise<ImagePageSourc
     canvas.width = 0;
     canvas.height = 0;
 
-    const bytes = new Uint8Array(await encodedBlob.arrayBuffer());
-    const previewBlob = new Blob([bytes], { type: outMime });
-    const previewUrl = URL.createObjectURL(previewBlob);
+    const preparedFile = new File([encodedBlob], file.name || 'page-image.jpg', {
+      type: outMime,
+      lastModified: Date.now(),
+    });
+    const previewUrl = URL.createObjectURL(preparedFile);
 
     return {
       kind: 'image',
       fileName: file.name,
       previewUrl,
-      format: isPng ? 'png' : 'jpg',
-      bytes,
+      pendingFile: preparedFile,
+      mimeType: outMime,
       width: targetW,
       height: targetH,
     };

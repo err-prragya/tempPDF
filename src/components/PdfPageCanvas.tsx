@@ -1,6 +1,11 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { Image as ImageIcon, Star, X } from 'lucide-react';
-import type { HighlightRect, ImagePin } from '../types/pdf';
+import type {
+  HighlightRect,
+  ImagePin,
+  RotationDelta,
+  VirtualImagePageSpec,
+} from '../types/pdf';
 import { DEFAULT_HIGHLIGHT_COLOR, hexToRgba } from '../utils/colors';
 import { normalizeHighlightStars } from '../utils/highlightFilter';
 import { schedulePageRender, type LoadedPdfProxy } from '../utils/pdfLoader';
@@ -16,8 +21,12 @@ import {
 
 interface PdfPageCanvasProps {
   pdf: LoadedPdfProxy;
-  pageNumber: number; // 1-indexed
-  pageIndex: number; // 0-indexed
+  pageNumber: number; // 1-indexed displayed page number
+  pageIndex: number; // 0-indexed displayed page index
+  sourcePageNumber?: number; // 1-indexed page in original PDF when reordered
+  addedRotation?: RotationDelta; // Non-destructive clockwise rotation
+  imagePageSpec?: VirtualImagePageSpec | null; // Inserted image page spec
+  onLoadImageAssetUrl?: (assetFileName: string) => Promise<string | null>;
   pageWidth: number;
   pageHeight: number;
   currentPageIndexRef: React.RefObject<number>;
@@ -70,6 +79,10 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
   pdf,
   pageNumber,
   pageIndex,
+  sourcePageNumber,
+  addedRotation = 0,
+  imagePageSpec = null,
+  onLoadImageAssetUrl,
   pageWidth,
   pageHeight,
   currentPageIndexRef,
@@ -141,6 +154,9 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
       }
     };
 
+    const effectiveSourcePage = sourcePageNumber ?? pageNumber;
+    const onLoadImageAssetUrlRef = onLoadImageAssetUrl;
+
     const startRender = async () => {
       try {
         await schedulePageRender(
@@ -148,10 +164,83 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
           () => cancelled,
           async () => {
             if (cancelled) return;
-            const page = await pdf.getPage(pageNumber);
+
+            if (imagePageSpec && onLoadImageAssetUrlRef) {
+              const url = await onLoadImageAssetUrlRef(imagePageSpec.assetFileName);
+              if (cancelled || !url) return;
+
+              const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+                const el = new Image();
+                el.onload = () => resolve(el);
+                el.onerror = () => reject(new Error('Failed to load edited image page.'));
+                el.src = url;
+              });
+              if (cancelled) return;
+
+              const natW = Math.max(1, img.naturalWidth || imagePageSpec.width);
+              const natH = Math.max(1, img.naturalHeight || imagePageSpec.height);
+              const rot = addedRotation ?? 0;
+              const safeW = rot === 90 || rot === 270 ? natH : natW;
+              const safeH = rot === 90 || rot === 270 ? natW : natH;
+              onPageAspectRatioRef.current?.(pageIndex, safeH / safeW);
+
+              const rawScale = pageWidth / safeW;
+              const dpr = Math.min(window.devicePixelRatio || 1, 1.5);
+              const maxWScale = MAX_CANVAS_PIXEL_WIDTH / safeW;
+              const maxHScale = MAX_CANVAS_PIXEL_HEIGHT / safeH;
+              const maxAreaScale = Math.sqrt(
+                MAX_CANVAS_PIXEL_AREA / Math.max(1, safeW * safeH)
+              );
+              const renderScale = Math.max(
+                0.1,
+                Math.min(rawScale * dpr, maxWScale, maxHScale, maxAreaScale)
+              );
+
+              const pixelWidth = Math.max(1, Math.round(safeW * renderScale));
+              const pixelHeight = Math.max(1, Math.round(safeH * renderScale));
+              if (!baseCanvas || !overlayCanvas || cancelled) return;
+
+              const offscreen = document.createElement('canvas');
+              offscreen.width = pixelWidth;
+              offscreen.height = pixelHeight;
+              bufferCanvas = offscreen;
+
+              const offCtx = offscreen.getContext('2d', { alpha: false });
+              if (offCtx) {
+                offCtx.fillStyle = '#FFFFFF';
+                offCtx.fillRect(0, 0, pixelWidth, pixelHeight);
+                const drawW = natW * renderScale;
+                const drawH = natH * renderScale;
+                offCtx.save();
+                offCtx.translate(pixelWidth / 2, pixelHeight / 2);
+                offCtx.rotate((rot * Math.PI) / 180);
+                offCtx.drawImage(img, -drawW / 2, -drawH / 2, drawW, drawH);
+                offCtx.restore();
+              }
+
+              if (baseCanvas.width !== pixelWidth || baseCanvas.height !== pixelHeight) {
+                baseCanvas.width = pixelWidth;
+                baseCanvas.height = pixelHeight;
+              }
+              if (overlayCanvas.width !== pixelWidth || overlayCanvas.height !== pixelHeight) {
+                overlayCanvas.width = pixelWidth;
+                overlayCanvas.height = pixelHeight;
+              }
+
+              const baseCtx = baseCanvas.getContext('2d', { alpha: false });
+              if (baseCtx) {
+                baseCtx.drawImage(offscreen, 0, 0);
+              }
+              releaseBuffer();
+              setRenderTick((t) => t + 1);
+              return;
+            }
+
+            const page = await pdf.getPage(effectiveSourcePage);
             if (cancelled) return;
 
-            const baseViewport = page.getViewport({ scale: 1 });
+            const totalRotation = (page.rotate + (addedRotation ?? 0)) % 360;
+            const baseViewport = page.getViewport({ scale: 1, rotation: totalRotation });
             const safeW = Math.max(1, baseViewport.width);
             const safeH = Math.max(1, baseViewport.height);
             const nextRatio = safeH / safeW;
@@ -166,7 +255,10 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
               0.1,
               Math.min(rawScale * dpr, maxWScale, maxHScale, maxAreaScale)
             );
-            const renderViewport = page.getViewport({ scale: renderScale });
+            const renderViewport = page.getViewport({
+              scale: renderScale,
+              rotation: totalRotation,
+            });
 
             if (!baseCanvas || !overlayCanvas || cancelled) return;
 
@@ -245,7 +337,19 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
         releaseBuffer();
       }
     };
-  }, [pdf, pageNumber, pageIndex, pageWidth, currentPageIndexRef]);
+  }, [
+    pdf,
+    pageNumber,
+    pageIndex,
+    sourcePageNumber,
+    addedRotation,
+    imagePageSpec?.assetFileName,
+    imagePageSpec?.width,
+    imagePageSpec?.height,
+    onLoadImageAssetUrl,
+    pageWidth,
+    currentPageIndexRef,
+  ]);
 
   // Draw full-opacity (1.0) straight-line highlight strips onto overlay canvas
   useEffect(() => {

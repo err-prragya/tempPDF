@@ -32,6 +32,7 @@ import {
   toggleStarFilter,
 } from '../utils/highlightFilter';
 import { openPdfHandle, type LoadedPdfProxy, type ParsedPdfHandle } from '../utils/pdfLoader';
+import { getImagePageAspectRatio, resolveEffectivePages } from '../utils/pdfEditor';
 import {
   captureScrollAnchor,
   computePageJumpScrollTop,
@@ -124,6 +125,8 @@ export const LandscapeReader: React.FC<LandscapeReaderProps> = ({
   onUpdateHighlightStarsRef.current = onUpdateHighlightStars;
   const onRemoveHighlightRef = useRef(onRemoveHighlight);
   onRemoveHighlightRef.current = onRemoveHighlight;
+  const pageEditsRef = useRef(documentRecord.pageEdits);
+  pageEditsRef.current = documentRecord.pageEdits;
 
   const handleAddHighlight = useCallback((hl: HighlightRect) => {
     onAddHighlightRef.current(hl);
@@ -343,19 +346,51 @@ export const LandscapeReader: React.FC<LandscapeReaderProps> = ({
           return;
         }
         handle = opened;
+        const initialSlots = resolveEffectivePages(opened.pdf.numPages, pageEditsRef.current);
+        const seededRatios: Record<number, number> = {};
+        initialSlots.forEach((slot, idx) => {
+          if (slot.kind === 'image') {
+            seededRatios[idx] = getImagePageAspectRatio(
+              slot.width,
+              slot.height,
+              slot.addedRotation
+            );
+          }
+        });
+        if (Object.keys(seededRatios).length > 0 && active) {
+          pageAspectRatiosRef.current = seededRatios;
+          setPageAspectRatios(seededRatios);
+        }
+
         try {
-          const firstPage = await opened.pdf.getPage(1);
-          const vp = firstPage.getViewport({ scale: 1 });
-          const ratio = vp.height / Math.max(1, vp.width);
-          if (active && Number.isFinite(ratio) && ratio > 0.2 && ratio < 5) {
-            setDefaultPageAspectRatio(ratio);
+          const firstPdfSlot = initialSlots.find((s) => s.kind === 'pdf');
+          if (firstPdfSlot && firstPdfSlot.kind === 'pdf') {
+            const firstPage = await opened.pdf.getPage(firstPdfSlot.originalPageIndex + 1);
+            const vp = firstPage.getViewport({
+              scale: 1,
+              rotation: (firstPage.rotate + firstPdfSlot.addedRotation) % 360,
+            });
+            const ratio = vp.height / Math.max(1, vp.width);
+            if (active && Number.isFinite(ratio) && ratio > 0.2 && ratio < 5) {
+              setDefaultPageAspectRatio(ratio);
+            }
+          } else if (initialSlots[0]?.kind === 'image') {
+            const imgSlot = initialSlots[0];
+            const ratio = getImagePageAspectRatio(
+              imgSlot.width,
+              imgSlot.height,
+              imgSlot.addedRotation
+            );
+            if (active && Number.isFinite(ratio) && ratio > 0.2 && ratio < 5) {
+              setDefaultPageAspectRatio(ratio);
+            }
           }
         } catch {
           // fall back to default aspect ratio
         }
         if (!active) return;
         setPdfProxy(opened.pdf);
-        onPagesResolvedRef.current?.(opened.pdf.numPages);
+        onPagesResolvedRef.current?.(initialSlots.length);
       } catch (err) {
         if (active) {
           console.error('Failed to parse PDF:', err);
@@ -372,7 +407,12 @@ export const LandscapeReader: React.FC<LandscapeReaderProps> = ({
     };
   }, [pdfSource]);
 
-  const numPages = pdfProxy?.numPages ?? 0;
+  const effectivePages = useMemo(
+    () => (pdfProxy ? resolveEffectivePages(pdfProxy.numPages, documentRecord.pageEdits) : []),
+    [pdfProxy, documentRecord.pageEdits]
+  );
+
+  const numPages = effectivePages.length;
 
   const { layouts, totalHeight } = useMemo(
     () =>
@@ -932,39 +972,48 @@ export const LandscapeReader: React.FC<LandscapeReaderProps> = ({
                 style={{ height: `${visibleWindow.topSpacerHeight}px`, flexShrink: 0 }}
               />
             )}
-            {mountedLayouts.map((layout) => (
-              <PdfPageCanvas
-                key={`${documentRecord.id}-p${layout.pageNumber}`}
-                pdf={pdfProxy}
-                pageNumber={layout.pageNumber}
-                pageIndex={layout.pageIndex}
-                pageWidth={containerWidth}
-                pageHeight={layout.height}
-                currentPageIndexRef={currentPageIndexRef}
-                opacity={documentRecord.opacity}
-                greyscale={documentRecord.greyscale}
-                solidHighlight={Boolean(documentRecord.highlightSolid)}
-                activeHighlightColor={activeColor}
-                activeHighlightWidth={activeWidth}
-                highlights={highlightsByPage.get(layout.pageIndex) ?? EMPTY_HIGHLIGHTS}
-                imagePins={pinsByPage.get(layout.pageIndex) ?? EMPTY_PINS}
-                focusedHighlightId={focusedHighlightId}
-                selectedHighlightId={selectedHighlightId}
-                isPlacingImage={Boolean(pendingImageFile)}
-                isBase={isBase}
-                isRotatedLandscape={isPortraitViewport}
-                scrollContainerRef={scrollContainerRef}
-                onPageAspectRatio={handlePageAspectRatio}
-                onAddHighlight={handleAddHighlight}
-                onSelectHighlightId={handleSelectHighlightOnPage}
-                onUpdateHighlightStars={handleUpdateHighlightStars}
-                onRemoveHighlight={handleRemoveHighlight}
-                onUndoHighlight={handleUndoTrigger}
-                onPlaceImageAt={handlePlaceImageAt}
-                onOpenImagePin={handleOpenImagePin}
-                onBaseEditAttempt={handleBaseEditAttempt}
-              />
-            ))}
+            {mountedLayouts.map((layout) => {
+              const slot = effectivePages[layout.pageIndex];
+              return (
+                <PdfPageCanvas
+                  key={`${documentRecord.id}-${slot?.id ?? layout.pageNumber}-r${slot?.addedRotation ?? 0}`}
+                  pdf={pdfProxy}
+                  pageNumber={layout.pageNumber}
+                  pageIndex={layout.pageIndex}
+                  sourcePageNumber={
+                    slot?.kind === 'pdf' ? slot.originalPageIndex + 1 : layout.pageNumber
+                  }
+                  addedRotation={slot?.addedRotation ?? 0}
+                  imagePageSpec={slot?.kind === 'image' ? slot : null}
+                  onLoadImageAssetUrl={onLoadImageAssetUrl}
+                  pageWidth={containerWidth}
+                  pageHeight={layout.height}
+                  currentPageIndexRef={currentPageIndexRef}
+                  opacity={documentRecord.opacity}
+                  greyscale={documentRecord.greyscale}
+                  solidHighlight={Boolean(documentRecord.highlightSolid)}
+                  activeHighlightColor={activeColor}
+                  activeHighlightWidth={activeWidth}
+                  highlights={highlightsByPage.get(layout.pageIndex) ?? EMPTY_HIGHLIGHTS}
+                  imagePins={pinsByPage.get(layout.pageIndex) ?? EMPTY_PINS}
+                  focusedHighlightId={focusedHighlightId}
+                  selectedHighlightId={selectedHighlightId}
+                  isPlacingImage={Boolean(pendingImageFile)}
+                  isBase={isBase}
+                  isRotatedLandscape={isPortraitViewport}
+                  scrollContainerRef={scrollContainerRef}
+                  onPageAspectRatio={handlePageAspectRatio}
+                  onAddHighlight={handleAddHighlight}
+                  onSelectHighlightId={handleSelectHighlightOnPage}
+                  onUpdateHighlightStars={handleUpdateHighlightStars}
+                  onRemoveHighlight={handleRemoveHighlight}
+                  onUndoHighlight={handleUndoTrigger}
+                  onPlaceImageAt={handlePlaceImageAt}
+                  onOpenImagePin={handleOpenImagePin}
+                  onBaseEditAttempt={handleBaseEditAttempt}
+                />
+              );
+            })}
             {visibleWindow.bottomSpacerHeight > 0 && (
               <div
                 aria-hidden="true"

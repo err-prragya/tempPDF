@@ -1,16 +1,14 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import type { HighlightRect, ImagePin, PdfDocumentRecord } from './types/pdf';
+import type { HighlightRect, ImagePin, PdfDocumentRecord, VirtualPageSpec } from './types/pdf';
 import { LibraryView, type FolderMode } from './components/LibraryView';
 import { LandscapeReader } from './components/LandscapeReader';
 import { PdfEditMode } from './components/PdfEditMode';
 import { OfflineIndicator } from './components/OfflineIndicator';
 import {
-  computeBlobFingerprint,
   FOLDER_DATA_FILENAME,
   serializeFolderMetadata,
   type FolderMetadataFile,
 } from './utils/folderMetadata';
-import { splitParentAndBaseName } from './utils/folderTree';
 import {
   clearSavedFolderHandle,
   deleteImageAssetFromFolder,
@@ -351,57 +349,35 @@ export default function App() {
     [documents, folderMode]
   );
 
-  const handleSaveEditedPdf = useCallback(
-    async (rebuiltBytes: Uint8Array, updatedDoc: PdfDocumentRecord) => {
-      const newBlob = new Blob([rebuiltBytes.slice().buffer], { type: 'application/pdf' });
-      const newContentHash = await computeBlobFingerprint(newBlob);
+  const handleApplyPageEdits = useCallback(
+    async (
+      nextPageEdits: VirtualPageSpec[] | undefined,
+      updatedDoc: PdfDocumentRecord
+    ) => {
+      const prevDoc = documentsRef.current.find((d) => d.id === updatedDoc.id);
+      const removedImageAssets = (prevDoc?.pageEdits ?? [])
+        .filter((slot) => slot.kind === 'image')
+        .map((slot) => slot.assetFileName);
+
       const nextRecord: PdfDocumentRecord = {
         ...updatedDoc,
-        fileSize: newBlob.size,
-        contentHash: newContentHash,
+        pageEdits: nextPageEdits && nextPageEdits.length > 0 ? nextPageEdits : undefined,
       };
-      const { parentPath, baseName } = splitParentAndBaseName(nextRecord.name);
-      const outFile = new File([newBlob], baseName, {
-        type: 'application/pdf',
-        lastModified: Date.now(),
-      });
+      const nextDocs = documentsRef.current.map((d) =>
+        d.id === nextRecord.id ? nextRecord : d
+      );
+      commitDocuments(nextDocs);
 
       if (folderMode === 'readwrite' && dirHandleRef.current) {
-        const written = await writePdfFileToFolder(
-          dirHandleRef.current,
-          outFile,
-          parentPath,
-          dirHandlesByPathRef.current
-        );
-        fileHandlesRef.current[written.relativePath] = written.fileHandle;
-        const nextDocs = documentsRef.current.map((d) =>
-          d.id === nextRecord.id ? nextRecord : d
-        );
-        commitDocuments(nextDocs);
         metadataRef.current = await writeFolderMetadata(
           dirHandleRef.current,
           nextDocs,
           metadataRef.current
         );
-      } else {
-        fallbackFilesRef.current[nextRecord.name] = outFile;
-        const nextDocs = documentsRef.current.map((d) =>
-          d.id === nextRecord.id ? nextRecord : d
-        );
-        commitDocuments(nextDocs);
-
-        // Offer direct file download in read-only fallback mode since disk overwrite is unavailable
-        const url = URL.createObjectURL(newBlob);
-        const a = document.createElement('a');
-        a.href = url;
-        a.download = baseName;
-        document.body.appendChild(a);
-        a.click();
-        a.remove();
-        URL.revokeObjectURL(url);
       }
-
-      setActiveSource(newBlob);
+      if (removedImageAssets.length > 0) {
+        cleanupUnreferencedAssets(removedImageAssets, nextDocs);
+      }
     },
     [folderMode, commitDocuments]
   );
@@ -505,6 +481,9 @@ export default function App() {
     try {
       const candidateAssets = [
         ...getDocumentImagePins(targetDoc).map((p) => p.assetFileName),
+        ...(targetDoc.pageEdits ?? [])
+          .filter((slot) => slot.kind === 'image')
+          .map((slot) => slot.assetFileName),
         ...targetDoc.variants.flatMap((v) =>
           (v.imagePins ?? []).map((p) => p.assetFileName)
         ),
@@ -652,7 +631,9 @@ export default function App() {
               setActiveSource(null);
             }
           }}
-          onSaveEditedPdf={handleSaveEditedPdf}
+          onSaveImageAsset={handleSaveImageAsset}
+          onLoadImageAssetUrl={handleLoadImageAssetUrl}
+          onApplyPageEdits={handleApplyPageEdits}
         />
       </>
     );

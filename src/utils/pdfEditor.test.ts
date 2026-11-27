@@ -1,32 +1,26 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { PDFDocument } from 'pdf-lib';
 import type { PdfDocumentRecord } from '../types/pdf';
-import { createSamplePdfBytes } from './samplePdf';
 import {
-  buildEditedPdfBytes,
+  buildVirtualPageSpecsFromEditable,
+  createDefaultVirtualPages,
+  getImagePageAspectRatio,
   insertEditablePages,
+  isPagePlanEqualToOriginal,
   moveEditablePage,
   normalizeRotationDegrees,
   remapDocumentAnnotations,
   removeEditablePageAt,
+  resolveEffectivePages,
   rotateEditablePage,
   rotateNormalizedPoint,
   rotatePageDelta,
   type EditablePdfPage,
 } from './pdfEditor';
 
-// Minimal valid 1x1 RGBA PNG binary
-const TINY_PNG_BYTES = Uint8Array.from(
-  Buffer.from(
-    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a6p0AAAAASUVORK5CYII=',
-    'base64'
-  )
-);
-
-function makeSamplePages(count = 3): EditablePdfPage[] {
+function makeSampleEditablePages(count = 3): EditablePdfPage[] {
   return Array.from({ length: count }, (_, idx) => ({
-    id: `p-${idx}`,
+    id: `orig-${idx}`,
     source: {
       kind: 'pdf',
       originalPageIndex: idx,
@@ -47,17 +41,40 @@ test('normalizeRotationDegrees and rotatePageDelta handle CW/CCW wraparound', ()
   assert.equal(rotatePageDelta(90, 'ccw'), 0);
 });
 
+test('createDefaultVirtualPages, resolveEffectivePages, and isPagePlanEqualToOriginal work cleanly', () => {
+  const defaults = createDefaultVirtualPages(3);
+  assert.deepEqual(
+    defaults.map((p) => p.id),
+    ['orig-0', 'orig-1', 'orig-2']
+  );
+  assert.equal(isPagePlanEqualToOriginal(defaults, 3), true);
+
+  const reordered = moveEditablePage(defaults, 0, 2);
+  assert.equal(isPagePlanEqualToOriginal(reordered, 3), false);
+
+  const rotated = rotateEditablePage(defaults, 1, 'cw');
+  assert.equal(isPagePlanEqualToOriginal(rotated, 3), false);
+
+  // Filters invalid out-of-range page refs cleanly
+  const resolved = resolveEffectivePages(2, [
+    { id: 'orig-1', kind: 'pdf', originalPageIndex: 1, addedRotation: 90 },
+    { id: 'orig-99', kind: 'pdf', originalPageIndex: 99, addedRotation: 0 },
+  ]);
+  assert.equal(resolved.length, 1);
+  assert.equal(resolved[0].id, 'orig-1');
+});
+
 test('moveEditablePage, rotateEditablePage, insertEditablePages, and removeEditablePageAt mutate immutably', () => {
-  const initial = makeSamplePages(3);
+  const initial = makeSampleEditablePages(3);
 
   const reordered = moveEditablePage(initial, 0, 2);
   assert.deepEqual(
     reordered.map((p) => p.id),
-    ['p-1', 'p-2', 'p-0']
+    ['orig-1', 'orig-2', 'orig-0']
   );
   assert.deepEqual(
     initial.map((p) => p.id),
-    ['p-0', 'p-1', 'p-2']
+    ['orig-0', 'orig-1', 'orig-2']
   );
 
   const rotated = rotateEditablePage(reordered, 1, 'cw');
@@ -70,8 +87,8 @@ test('moveEditablePage, rotateEditablePage, insertEditablePages, and removeEdita
       kind: 'image',
       fileName: 'photo.png',
       previewUrl: 'blob:mock',
-      format: 'png',
-      bytes: TINY_PNG_BYTES,
+      assetFileName: 'asset_1.png',
+      mimeType: 'image/png',
       width: 400,
       height: 300,
     },
@@ -80,28 +97,32 @@ test('moveEditablePage, rotateEditablePage, insertEditablePages, and removeEdita
   const inserted = insertEditablePages(rotated, [imgPage], 0);
   assert.deepEqual(
     inserted.map((p) => p.id),
-    ['p-1', 'img-1', 'p-2', 'p-0']
+    ['orig-1', 'img-1', 'orig-2', 'orig-0']
   );
 
   const removed = removeEditablePageAt(inserted, 2);
   assert.deepEqual(
     removed.map((p) => p.id),
-    ['p-1', 'img-1', 'p-0']
+    ['orig-1', 'img-1', 'orig-0']
   );
 
-  // Never removes last remaining page
-  const single = makeSamplePages(1);
+  const single = makeSampleEditablePages(1);
   assert.equal(removeEditablePageAt(single, 0).length, 1);
 });
 
-test('rotateNormalizedPoint maps normalized coordinates accurately', () => {
+test('getImagePageAspectRatio swaps width and height at 90 and 270 degrees', () => {
+  assert.equal(getImagePageAspectRatio(400, 200, 0), 0.5);
+  assert.equal(getImagePageAspectRatio(400, 200, 180), 0.5);
+  assert.equal(getImagePageAspectRatio(400, 200, 90), 2);
+  assert.equal(getImagePageAspectRatio(400, 200, 270), 2);
+});
+
+test('rotateNormalizedPoint and multi-step remapDocumentAnnotations preserve highlights across save & restore', () => {
   assert.deepEqual(rotateNormalizedPoint(0.2, 0.3, 0), { x: 0.2, y: 0.3 });
   assert.deepEqual(rotateNormalizedPoint(0.2, 0.3, 90), { x: 0.7, y: 0.2 });
   assert.deepEqual(rotateNormalizedPoint(0.2, 0.3, 180), { x: 0.8, y: 0.7 });
   assert.deepEqual(rotateNormalizedPoint(0.2, 0.3, 270), { x: 0.3, y: 0.8 });
-});
 
-test('remapDocumentAnnotations remaps highlights and imagePins across reorder, deletion, insertion, and rotation', () => {
   const doc: PdfDocumentRecord = {
     id: 'doc-1',
     name: 'notes.pdf',
@@ -131,17 +152,6 @@ test('remapDocumentAnnotations remaps highlights and imagePins across reorder, d
             stars: 3,
             createdAt: 100,
           },
-          {
-            id: 'hl-deleted',
-            pageIndex: 1,
-            xStart: 0.2,
-            xEnd: 0.5,
-            yCenter: 0.5,
-            heightRatio: 0.02,
-            color: '#FDE047',
-            stars: 1,
-            createdAt: 100,
-          },
         ],
         imagePins: [],
         createdAt: 100,
@@ -161,87 +171,73 @@ test('remapDocumentAnnotations remaps highlights and imagePins across reorder, d
     ],
   };
 
-  // New order: [old page 2 (rotated 90 CW), inserted image, old page 0 (rotated 180)]
-  // Old page 1 was deleted.
-  const finalPages: EditablePdfPage[] = [
+  const step0 = createDefaultVirtualPages(3);
+  // Step 1: Move orig-0 to index 2 with 180° rotation, move orig-2 to index 0 with 90° CW, insert image at index 1
+  const step1 = [
+    { id: 'orig-2', addedRotation: 90 as const },
+    { id: 'img-1', addedRotation: 0 as const },
+    { id: 'orig-0', addedRotation: 180 as const },
+  ];
+
+  const afterSave1 = remapDocumentAnnotations(doc, step0, step1);
+  assert.equal(afterSave1.pageCount, 3);
+  const hlAfter1 = afterSave1.variants[1].highlights[0];
+  assert.equal(hlAfter1.pageIndex, 2);
+  assert.ok(Math.abs(hlAfter1.xStart - 0.6) < 1e-6);
+  assert.ok(Math.abs(hlAfter1.xEnd - 0.9) < 1e-6);
+  assert.ok(Math.abs(hlAfter1.yCenter - 0.8) < 1e-6);
+  assert.equal(afterSave1.imagePins![0].pageIndex, 0);
+  assert.ok(Math.abs(afterSave1.imagePins![0].x - 0.25) < 1e-6);
+  assert.ok(Math.abs(afterSave1.imagePins![0].y - 0.25) < 1e-6);
+
+  // Step 2: Restore back to original order & 0° rotation -> highlights return to exact original position!
+  const afterRestore = remapDocumentAnnotations(afterSave1, step1, step0);
+  const hlRestored = afterRestore.variants[1].highlights[0];
+  assert.equal(hlRestored.pageIndex, 0);
+  assert.ok(Math.abs(hlRestored.xStart - 0.1) < 1e-6);
+  assert.ok(Math.abs(hlRestored.xEnd - 0.4) < 1e-6);
+  assert.ok(Math.abs(hlRestored.yCenter - 0.2) < 1e-6);
+  assert.equal(afterRestore.imagePins![0].pageIndex, 2);
+  assert.ok(Math.abs(afterRestore.imagePins![0].x - 0.25) < 1e-6);
+  assert.ok(Math.abs(afterRestore.imagePins![0].y - 0.75) < 1e-6);
+});
+
+test('buildVirtualPageSpecsFromEditable produces clean serializable virtual page specs', () => {
+  const editable: EditablePdfPage[] = [
     {
-      id: 'p2',
-      source: { kind: 'pdf', originalPageIndex: 2, baseRotation: 0, aspectRatio: 0.77 },
+      id: 'orig-1',
+      source: { kind: 'pdf', originalPageIndex: 1, baseRotation: 0, aspectRatio: 1.3 },
       addedRotation: 90,
     },
     {
-      id: 'img',
+      id: 'imgpage-1',
       source: {
         kind: 'image',
-        fileName: 'scan.png',
-        previewUrl: 'blob:scan',
-        format: 'png',
-        bytes: TINY_PNG_BYTES,
-        width: 500,
-        height: 500,
+        fileName: 'diagram.jpg',
+        previewUrl: 'blob:tmp',
+        mimeType: 'image/jpeg',
+        width: 1200,
+        height: 900,
       },
-      addedRotation: 0,
-    },
-    {
-      id: 'p0',
-      source: { kind: 'pdf', originalPageIndex: 0, baseRotation: 0, aspectRatio: 0.77 },
       addedRotation: 180,
     },
   ];
-
-  const remapped = remapDocumentAnnotations(doc, finalPages);
-  assert.equal(remapped.pageCount, 3);
-  assert.equal(remapped.variants[1].highlights.length, 1);
-  const hl0 = remapped.variants[1].highlights[0];
-  assert.equal(hl0.id, 'hl-page0');
-  assert.equal(hl0.pageIndex, 2);
-  assert.ok(Math.abs(hl0.xStart - 0.6) < 1e-6);
-  assert.ok(Math.abs(hl0.xEnd - 0.9) < 1e-6);
-  assert.ok(Math.abs(hl0.yCenter - 0.8) < 1e-6);
-
-  assert.equal(remapped.imagePins?.length, 1);
-  const pin = remapped.imagePins![0];
-  assert.equal(pin.pageIndex, 0);
-  assert.ok(Math.abs(pin.x - 0.25) < 1e-6);
-  assert.ok(Math.abs(pin.y - 0.25) < 1e-6);
-});
-
-test('buildEditedPdfBytes reorders, rotates, deletes, and embeds PNG page into valid PDF binary', async () => {
-  const sampleBytes = createSamplePdfBytes();
-
-  // Keep original page 2 (index 2, rotated 90 CW), insert PNG image page (rotated 270), keep original page 0 (index 0)
-  const pages: EditablePdfPage[] = [
-    {
-      id: 'orig-2',
-      source: { kind: 'pdf', originalPageIndex: 2, baseRotation: 0, aspectRatio: 0.77 },
-      addedRotation: 90,
-    },
-    {
-      id: 'img-new',
-      source: {
-        kind: 'image',
-        fileName: 'diagram.png',
-        previewUrl: 'blob:diagram',
-        format: 'png',
-        bytes: TINY_PNG_BYTES,
-        width: 800,
-        height: 600,
-      },
-      addedRotation: 270,
-    },
-    {
-      id: 'orig-0',
-      source: { kind: 'pdf', originalPageIndex: 0, baseRotation: 0, aspectRatio: 0.77 },
-      addedRotation: 0,
-    },
-  ];
-
-  const rebuiltBytes = await buildEditedPdfBytes(sampleBytes, pages);
-  assert.ok(rebuiltBytes.byteLength > 200);
-
-  const loaded = await PDFDocument.load(rebuiltBytes);
-  assert.equal(loaded.getPageCount(), 3);
-  assert.equal(loaded.getPage(0).getRotation().angle, 90);
-  assert.equal(loaded.getPage(1).getRotation().angle, 270);
-  assert.equal(loaded.getPage(2).getRotation().angle, 0);
+  const specs = buildVirtualPageSpecsFromEditable(editable, { 'imgpage-1': 'asset_abc.jpg' });
+  assert.equal(specs.length, 2);
+  assert.deepEqual(specs[0], {
+    id: 'orig-1',
+    kind: 'pdf',
+    originalPageIndex: 1,
+    addedRotation: 90,
+  });
+  assert.deepEqual(specs[1], {
+    id: 'imgpage-1',
+    kind: 'image',
+    assetFileName: 'asset_abc.jpg',
+    originalName: 'diagram.jpg',
+    mimeType: 'image/jpeg',
+    width: 1200,
+    height: 900,
+    addedRotation: 180,
+  });
 });

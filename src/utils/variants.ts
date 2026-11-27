@@ -291,6 +291,13 @@ export function isAssetReferencedInDocuments(
     if ((doc.imagePins ?? []).some((pin) => pin.assetFileName === assetFileName)) {
       return true;
     }
+    if (
+      (doc.pageEdits ?? []).some(
+        (slot) => slot.kind === 'image' && slot.assetFileName === assetFileName
+      )
+    ) {
+      return true;
+    }
     for (const variant of doc.variants) {
       if ((variant.imagePins ?? []).some((pin) => pin.assetFileName === assetFileName)) {
         return true;
