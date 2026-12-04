@@ -16,6 +16,7 @@ import type { PdfDocumentRecord, VirtualPageSpec } from '../types/pdf';
 import { splitParentAndBaseName } from '../utils/folderTree';
 import {
   openPdfHandle,
+  resetRenderQueue,
   schedulePageRender,
   type LoadedPdfProxy,
   type ParsedPdfHandle,
@@ -211,6 +212,7 @@ export const PdfEditMode: React.FC<PdfEditModeProps> = ({
   useEffect(() => {
     let active = true;
     let handle: ParsedPdfHandle | null = null;
+    resetRenderQueue();
     pdfProxyRef.current = null;
     renderedThumbPagesRef.current.clear();
     setIsParsing(true);
@@ -247,8 +249,9 @@ export const PdfEditMode: React.FC<PdfEditModeProps> = ({
         const baseRotationByIndex: Record<number, number> = {};
         const firstPdfSlot = effectiveSpecs.find((spec) => spec.kind === 'pdf');
         if (firstPdfSlot && firstPdfSlot.kind === 'pdf') {
+          let firstPage: Awaited<ReturnType<LoadedPdfProxy['getPage']>> | null = null;
           try {
-            const firstPage = await opened.pdf.getPage(firstPdfSlot.originalPageIndex + 1);
+            firstPage = await opened.pdf.getPage(firstPdfSlot.originalPageIndex + 1);
             if (!active) return;
             const vp = firstPage.getViewport({ scale: 1 });
             const ratio = vp.height / Math.max(1, vp.width);
@@ -260,6 +263,14 @@ export const PdfEditMode: React.FC<PdfEditModeProps> = ({
             baseRotationByIndex[firstPdfSlot.originalPageIndex] = defaultBaseRot;
           } catch {
             // keep safe defaults
+          } finally {
+            if (firstPage) {
+              try {
+                firstPage.cleanup();
+              } catch {
+                // ignore
+              }
+            }
           }
         }
         pdfAspectRatiosRef.current = ratiosMap;
@@ -323,6 +334,7 @@ export const PdfEditMode: React.FC<PdfEditModeProps> = ({
 
     return () => {
       active = false;
+      resetRenderQueue();
       pdfProxyRef.current = null;
       renderedThumbPagesRef.current.clear();
       if (handle) {
@@ -341,71 +353,83 @@ export const PdfEditMode: React.FC<PdfEditModeProps> = ({
       () => pdfProxyRef.current !== proxy,
       async () => {
         if (pdfProxyRef.current !== proxy) return;
-        const pdfPage = await proxy.getPage(pageIdx + 1);
-        if (pdfProxyRef.current !== proxy) return;
+        let pdfPage: Awaited<ReturnType<LoadedPdfProxy['getPage']>> | null = null;
+        try {
+          pdfPage = await proxy.getPage(pageIdx + 1);
+          if (pdfProxyRef.current !== proxy) return;
 
-        const baseVp = pdfPage.getViewport({ scale: 1 });
-        const ratio = baseVp.height / Math.max(1, baseVp.width);
-        const safeRatio = Number.isFinite(ratio) && ratio > 0 ? ratio : 1.3;
-        const pageRotate = pdfPage.rotate || 0;
-        pdfAspectRatiosRef.current[pageIdx] = safeRatio;
+          const baseVp = pdfPage.getViewport({ scale: 1 });
+          const ratio = baseVp.height / Math.max(1, baseVp.width);
+          const safeRatio = Number.isFinite(ratio) && ratio > 0 ? ratio : 1.3;
+          const pageRotate = pdfPage.rotate || 0;
+          pdfAspectRatiosRef.current[pageIdx] = safeRatio;
 
-        setPages((prev) => {
-          let changed = false;
-          const next = prev.map((p) => {
-            if (
-              p.source.kind === 'pdf' &&
-              p.source.originalPageIndex === pageIdx &&
-              (Math.abs(p.source.aspectRatio - safeRatio) > 0.02 ||
-                p.source.baseRotation !== pageRotate)
-            ) {
-              changed = true;
-              return {
-                ...p,
-                source: {
-                  ...p.source,
-                  aspectRatio: safeRatio,
-                  baseRotation: pageRotate,
-                },
-              };
-            }
-            return p;
+          setPages((prev) => {
+            let changed = false;
+            const next = prev.map((p) => {
+              if (
+                p.source.kind === 'pdf' &&
+                p.source.originalPageIndex === pageIdx &&
+                (Math.abs(p.source.aspectRatio - safeRatio) > 0.02 ||
+                  p.source.baseRotation !== pageRotate)
+              ) {
+                changed = true;
+                return {
+                  ...p,
+                  source: {
+                    ...p.source,
+                    aspectRatio: safeRatio,
+                    baseRotation: pageRotate,
+                  },
+                };
+              }
+              return p;
+            });
+            return changed ? next : prev;
           });
-          return changed ? next : prev;
-        });
 
-        const targetMaxEdge = 280;
-        const scale = Math.min(
-          1.35,
-          targetMaxEdge / Math.max(1, baseVp.width, baseVp.height)
-        );
-        const vp = pdfPage.getViewport({ scale });
-        const canvas = document.createElement('canvas');
-        canvas.width = Math.max(1, Math.round(vp.width));
-        canvas.height = Math.max(1, Math.round(vp.height));
-        const ctx = canvas.getContext('2d', { alpha: false });
-        if (!ctx) return;
-        ctx.fillStyle = '#FFFFFF';
-        ctx.fillRect(0, 0, canvas.width, canvas.height);
+          const targetMaxEdge = 280;
+          const scale = Math.min(
+            1.35,
+            targetMaxEdge / Math.max(1, baseVp.width, baseVp.height)
+          );
+          const vp = pdfPage.getViewport({ scale });
+          const canvas = document.createElement('canvas');
+          canvas.width = Math.max(1, Math.round(vp.width));
+          canvas.height = Math.max(1, Math.round(vp.height));
+          const ctx = canvas.getContext('2d', { alpha: false });
+          if (!ctx) return;
+          ctx.fillStyle = '#FFFFFF';
+          ctx.fillRect(0, 0, canvas.width, canvas.height);
 
-        const renderTask = pdfPage.render({
-          canvasContext: ctx,
-          canvas,
-          viewport: vp,
-        });
-        await renderTask.promise;
-        if (pdfProxyRef.current !== proxy) {
+          const renderTask = pdfPage.render({
+            canvasContext: ctx,
+            canvas,
+            viewport: vp,
+          });
+          await renderTask.promise;
+          if (pdfProxyRef.current !== proxy) {
+            canvas.width = 0;
+            canvas.height = 0;
+            return;
+          }
+          const dataUrl = canvas.toDataURL('image/jpeg', 0.8);
           canvas.width = 0;
           canvas.height = 0;
-          return;
+          if (pdfProxyRef.current === proxy) {
+            setThumbnails((prev) => ({ ...prev, [pageIdx]: dataUrl }));
+          }
+        } finally {
+          if (pdfPage) {
+            try {
+              pdfPage.cleanup();
+            } catch {
+              // ignore
+            }
+          }
         }
-        const dataUrl = canvas.toDataURL('image/jpeg', 0.8);
-        canvas.width = 0;
-        canvas.height = 0;
-        if (pdfProxyRef.current === proxy) {
-          setThumbnails((prev) => ({ ...prev, [pageIdx]: dataUrl }));
-        }
-      }
+      },
+      { timeoutMs: 25000 }
     ).catch(() => {
       renderedThumbPagesRef.current.delete(pageIdx);
     });

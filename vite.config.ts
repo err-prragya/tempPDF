@@ -51,7 +51,8 @@ export default defineConfig(() => {
           ],
         },
         workbox: {
-          globPatterns: ['**/*.{js,mjs,css,html,ico,png,svg,woff,woff2}'],
+          cleanupOutdatedCaches: true,
+          globPatterns: ['**/*.{js,mjs,css,html,ico,png,svg,woff,woff2,wasm}'],
           maximumFileSizeToCacheInBytes: 5 * 1024 * 1024,
           runtimeCaching: [
             {
@@ -83,12 +84,12 @@ export default defineConfig(() => {
               },
             },
             {
-              urlPattern: /^\/pdfjs\/.*/i,
+              urlPattern: ({ url }) => url.pathname.startsWith('/pdfjs/'),
               handler: 'CacheFirst',
               options: {
                 cacheName: 'pdfjs-assets-cache',
                 expiration: {
-                  maxEntries: 250,
+                  maxEntries: 500,
                   maxAgeSeconds: 60 * 60 * 24 * 365,
                 },
                 cacheableResponse: {

@@ -31,7 +31,13 @@ import {
   toggleColorFilter,
   toggleStarFilter,
 } from '../utils/highlightFilter';
-import { openPdfHandle, type LoadedPdfProxy, type ParsedPdfHandle } from '../utils/pdfLoader';
+import {
+  openPdfHandle,
+  resetPdfWorker,
+  resetRenderQueue,
+  type LoadedPdfProxy,
+  type ParsedPdfHandle,
+} from '../utils/pdfLoader';
 import { getImagePageAspectRatio, resolveEffectivePages } from '../utils/pdfEditor';
 import { splitParentAndBaseName } from '../utils/folderTree';
 import {
@@ -143,6 +149,7 @@ export const LandscapeReader: React.FC<LandscapeReaderProps> = ({
   const [defaultPageAspectRatio, setDefaultPageAspectRatio] = useState<number>(0.7727);
   const [pageAspectRatios, setPageAspectRatios] = useState<Record<number, number>>({});
   const [loadError, setLoadError] = useState<string | null>(null);
+  const [loadRetryNonce, setLoadRetryNonce] = useState(0);
   const [viewport, setViewport] = useState<{ w: number; h: number }>({
     w: typeof window !== 'undefined' ? window.innerWidth : 1280,
     h: typeof window !== 'undefined' ? window.innerHeight : 720,
@@ -314,12 +321,24 @@ export const LandscapeReader: React.FC<LandscapeReaderProps> = ({
 
     const ro = new ResizeObserver(updateSize);
     ro.observe(el);
-    return () => ro.disconnect();
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        updateSize();
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    window.addEventListener('pageshow', updateSize);
+    return () => {
+      ro.disconnect();
+      document.removeEventListener('visibilitychange', onVisibility);
+      window.removeEventListener('pageshow', updateSize);
+    };
   }, [isPortraitViewport, viewport.w, viewport.h]);
 
   useEffect(() => {
     let active = true;
     let handle: ParsedPdfHandle | null = null;
+    resetRenderQueue();
     setPdfProxy(null);
     pageAspectRatiosRef.current = {};
     setPageAspectRatios({});
@@ -367,13 +386,21 @@ export const LandscapeReader: React.FC<LandscapeReaderProps> = ({
           const firstPdfSlot = initialSlots.find((s) => s.kind === 'pdf');
           if (firstPdfSlot && firstPdfSlot.kind === 'pdf') {
             const firstPage = await opened.pdf.getPage(firstPdfSlot.originalPageIndex + 1);
-            const vp = firstPage.getViewport({
-              scale: 1,
-              rotation: (firstPage.rotate + firstPdfSlot.addedRotation) % 360,
-            });
-            const ratio = vp.height / Math.max(1, vp.width);
-            if (active && Number.isFinite(ratio) && ratio > 0.2 && ratio < 5) {
-              setDefaultPageAspectRatio(ratio);
+            try {
+              const vp = firstPage.getViewport({
+                scale: 1,
+                rotation: (firstPage.rotate + firstPdfSlot.addedRotation) % 360,
+              });
+              const ratio = vp.height / Math.max(1, vp.width);
+              if (active && Number.isFinite(ratio) && ratio > 0.2 && ratio < 5) {
+                setDefaultPageAspectRatio(ratio);
+              }
+            } finally {
+              try {
+                firstPage.cleanup();
+              } catch {
+                // ignore
+              }
             }
           } else if (initialSlots[0]?.kind === 'image') {
             const imgSlot = initialSlots[0];
@@ -402,11 +429,12 @@ export const LandscapeReader: React.FC<LandscapeReaderProps> = ({
 
     return () => {
       active = false;
+      resetRenderQueue();
       if (handle) {
         handle.dispose().catch(() => {});
       }
     };
-  }, [pdfSource]);
+  }, [pdfSource, loadRetryNonce]);
 
   const effectivePages = useMemo(
     () => (pdfProxy ? resolveEffectivePages(pdfProxy.numPages, documentRecord.pageEdits) : []),
@@ -952,13 +980,26 @@ export const LandscapeReader: React.FC<LandscapeReaderProps> = ({
           <div className="h-full flex items-center justify-center p-8">
             <div className="max-w-md text-center space-y-3 bg-slate-900 border border-slate-800 rounded-xl p-6">
               <p className="text-sm font-medium text-red-400">{loadError}</p>
-              <button
-                type="button"
-                onClick={handleExit}
-                className="px-4 py-2 text-xs font-medium text-white bg-slate-800 hover:bg-slate-700 rounded-lg"
-              >
-                Return to Library
-              </button>
+              <div className="flex items-center justify-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    resetPdfWorker();
+                    resetRenderQueue();
+                    setLoadRetryNonce((n) => n + 1);
+                  }}
+                  className="px-4 py-2 text-xs font-semibold text-slate-950 bg-amber-400 hover:bg-amber-300 rounded-lg transition-colors"
+                >
+                  Retry
+                </button>
+                <button
+                  type="button"
+                  onClick={handleExit}
+                  className="px-4 py-2 text-xs font-medium text-white bg-slate-800 hover:bg-slate-700 rounded-lg transition-colors"
+                >
+                  Return to Library
+                </button>
+              </div>
             </div>
           </div>
         ) : !pdfProxy || containerWidth <= 0 || containerHeight <= 0 ? (

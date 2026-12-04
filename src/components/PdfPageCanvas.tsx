@@ -119,6 +119,8 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
   onPageAspectRatioRef.current = onPageAspectRatio;
 
   const [renderTick, setRenderTick] = useState(0);
+  const [renderStatus, setRenderStatus] = useState<'loading' | 'rendered' | 'error'>('loading');
+  const [retryNonce, setRetryNonce] = useState(0);
   const [draftHighlight, setDraftHighlight] = useState<HighlightRect | null>(null);
 
   // Release canvas GPU backing store only when page unmounts from virtual window
@@ -156,6 +158,8 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
 
     const effectiveSourcePage = sourcePageNumber ?? pageNumber;
     const onLoadImageAssetUrlRef = onLoadImageAssetUrl;
+
+    setRenderStatus((prev) => (prev === 'error' ? 'loading' : prev));
 
     const startRender = async () => {
       try {
@@ -232,12 +236,15 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
                 baseCtx.drawImage(offscreen, 0, 0);
               }
               releaseBuffer();
+              setRenderStatus('rendered');
               setRenderTick((t) => t + 1);
               return;
             }
 
-            const page = await pdf.getPage(effectiveSourcePage);
-            if (cancelled) return;
+            let page: Awaited<ReturnType<LoadedPdfProxy['getPage']>> | null = null;
+            try {
+              page = await pdf.getPage(effectiveSourcePage);
+              if (cancelled) return;
 
             const totalRotation = (page.rotate + (addedRotation ?? 0)) % 360;
             const baseViewport = page.getViewport({ scale: 1, rotation: totalRotation });
@@ -297,13 +304,25 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
             if (baseCtx) {
               baseCtx.drawImage(offscreen, 0, 0);
             }
-            releaseBuffer();
-            setRenderTick((t) => t + 1);
-          }
+              releaseBuffer();
+              setRenderStatus('rendered');
+              setRenderTick((t) => t + 1);
+            } finally {
+              if (page) {
+                try {
+                  page.cleanup();
+                } catch {
+                  // ignore page cleanup error
+                }
+              }
+            }
+          },
+          { timeoutMs: 25000 }
         );
       } catch (err) {
         if (!cancelled && (err as { name?: string })?.name !== 'RenderingCancelledException') {
           console.error(`PDF page ${pageNumber} render error:`, err);
+          setRenderStatus('error');
         }
         releaseBuffer();
       }
@@ -349,6 +368,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
     onLoadImageAssetUrl,
     pageWidth,
     currentPageIndexRef,
+    retryNonce,
   ]);
 
   // Draw full-opacity (1.0) straight-line highlight strips onto overlay canvas
@@ -620,6 +640,42 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
         }}
         className="absolute inset-0 block pointer-events-none"
       />
+
+      {/* Non-blank loading / error fallback so failed or stalled pages never look silently dead */}
+      {renderTick === 0 && renderStatus === 'loading' && (
+        <div
+          aria-hidden="true"
+          className="absolute inset-0 flex items-center justify-center pointer-events-none"
+        >
+          <span className="px-2.5 py-1 rounded-md bg-slate-100/90 text-[11px] font-mono-num text-slate-500 border border-slate-200/80">
+            Page {pageNumber}
+          </span>
+        </div>
+      )}
+
+      {renderStatus === 'error' && (
+        <div
+          role="alert"
+          onPointerDown={(ev) => ev.stopPropagation()}
+          onPointerUp={(ev) => ev.stopPropagation()}
+          onClick={(ev) => ev.stopPropagation()}
+          className="absolute inset-0 flex flex-col items-center justify-center gap-2 bg-slate-100/95 text-slate-800 p-4 text-center z-10"
+        >
+          <p className="text-xs font-medium text-slate-700">
+            Page {pageNumber} could not be rendered.
+          </p>
+          <button
+            type="button"
+            onClick={() => {
+              setRenderStatus('loading');
+              setRetryNonce((n) => n + 1);
+            }}
+            className="px-3 py-1.5 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 rounded-lg transition-colors"
+          >
+            Retry Page {pageNumber}
+          </button>
+        </div>
+      )}
 
       {/* Interactive star rating + remove controls and focus indicator on highlights */}
       {highlights.map((hl) => {

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { RenderQueue } from './renderQueue';
+import { RenderQueue, RenderTimeoutError } from './renderQueue';
 
 function deferred<T = void>() {
   let resolve!: (val: T) => void;
@@ -98,4 +98,95 @@ test('RenderQueue wakes lowest priority score first and skips cancelled waiters'
   await Promise.all([p1, pLow, pCancelled, pHigh]);
   assert.deepEqual(order, ['first', 'high-priority', 'low-priority']);
   assert.equal(queue.getActiveCount(), 0);
+});
+
+test('RenderQueue releases slot on timeout so hung tasks never deadlock future renders', async () => {
+  const queue = new RenderQueue(1, 30);
+  const hungGate = deferred();
+
+  await assert.rejects(
+    queue.schedule(
+      () => 0,
+      () => false,
+      async () => {
+        await hungGate.promise;
+        return 'late';
+      }
+    ),
+    (err) => err instanceof RenderTimeoutError
+  );
+
+  assert.equal(queue.getActiveCount(), 0);
+
+  const nextResult = await queue.schedule(
+    () => 0,
+    () => false,
+    async () => 'recovered'
+  );
+  assert.equal(nextResult, 'recovered');
+  assert.equal(queue.getActiveCount(), 0);
+
+  // Settling the late hung promise afterward must not corrupt activeRenders
+  hungGate.resolve();
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(queue.getActiveCount(), 0);
+});
+
+test('RenderQueue.reset clears hung active slots and isolates stale epoch completions', async () => {
+  const queue = new RenderQueue(1, 0);
+  const staleGate = deferred();
+  const ran: string[] = [];
+
+  const staleActive = queue.schedule(
+    () => 0,
+    () => false,
+    async () => {
+      ran.push('stale-active');
+      await staleGate.promise;
+      return 'stale';
+    }
+  );
+
+  const staleQueued = queue.schedule(
+    () => 1,
+    () => false,
+    async () => {
+      ran.push('stale-queued');
+      return 'queued';
+    }
+  );
+
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(queue.getActiveCount(), 1);
+  assert.equal(queue.getWaitingCount(), 1);
+
+  queue.reset();
+  assert.equal(queue.getActiveCount(), 0);
+  assert.equal(queue.getWaitingCount(), 0);
+
+  const freshGate = deferred();
+  const freshTask = queue.schedule(
+    () => 0,
+    () => false,
+    async () => {
+      ran.push('fresh');
+      await freshGate.promise;
+      return 'ok';
+    }
+  );
+
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(queue.getActiveCount(), 1);
+
+  // Resolving stale active task from previous epoch must NOT decrement fresh activeCount
+  staleGate.resolve();
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(queue.getActiveCount(), 1);
+
+  freshGate.resolve();
+  assert.equal(await freshTask, 'ok');
+  assert.equal(await staleQueued, undefined);
+  await staleActive;
+  assert.equal(queue.getActiveCount(), 0);
+  assert.deepEqual(ran, ['stale-active', 'fresh']);
 });
